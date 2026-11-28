@@ -1,0 +1,173 @@
+<mujoco model="leg_one_5bar">
+  <!-- 由 make_leg_model.py 生成：单腿五连杆 + 足端轨迹点 -->
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+  <visual>
+    <global offwidth="1280" offheight="800"/>
+    <quality shadowsize="2048"/>
+  </visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" rgb1="0.88 0.90 0.93" rgb2="0.78 0.81 0.86"
+             width="512" height="512"/>
+    <material name="grid" texture="grid" texrepeat="8 8" reflectance="0.05"/>
+    <material name="metal" rgba="0.62 0.68 0.76 1"/>
+    <material name="dark" rgba="0.17 0.21 0.27 1"/>
+  </asset>
+  <worldbody>
+    <light name="key" directional="true" pos="0.5 -0.6 1.5" dir="-0.3 0.4 -1"
+           diffuse="0.75 0.75 0.75"/>
+    <light name="fill" directional="true" pos="-0.8 0.6 1.0" dir="0.5 -0.4 -0.8"
+           diffuse="0.25 0.25 0.28"/>
+    <geom name="floor" type="plane" size="1.5 1.5 0.02" pos="0 0 -0.278" material="grid"/>
+
+    <!-- 髋：固定不动（运动学预览，和 ROBOCON 的 kinematic 模式一样） -->
+    <body name="hip" pos="0 0 0">
+      <geom name="hip_mount" type="box" size="0.05 0.09 0.035" material="dark"/>
+      <site name="hip_site" pos="0 0 0" size="0.01" rgba="1 0.85 0.2 1"/>
+
+      <!-- 支链 1：大腿 -> 小腿 -->
+      <body name="thigh1" pos="0 0 0">
+        <joint name="hip1" type="hinge" axis="1 0 0" pos="0 0 0"/>
+        <geom name="thigh1_geom" type="capsule" fromto="0 0 0 0 0.135 0" size="0.016" material="metal"/>
+        <body name="calf1" pos="0 0.135 0">
+          <joint name="knee1" type="hinge" axis="1 0 0" pos="0 0 0"/>
+          <geom name="calf1_geom" type="capsule" fromto="0 0 0 0 0.26 0" size="0.012" material="metal"/>
+          <site name="foot1" pos="0 0.26 0" size="0.011" rgba="0.95 0.3 0.2 1"/>
+        </body>
+      </body>
+
+      <!-- 支链 2：大腿 -> 小腿（和支链 1 共面，足端在闭链点汇合） -->
+      <body name="thigh2" pos="0 0 0">
+        <joint name="hip2" type="hinge" axis="1 0 0" pos="0 0 0"/>
+        <geom name="thigh2_geom" type="capsule" fromto="0 0 0 0 0.135 0" size="0.016" material="metal"/>
+        <body name="calf2" pos="0 0.135 0">
+          <joint name="knee2" type="hinge" axis="1 0 0" pos="0 0 0"/>
+          <geom name="calf2_geom" type="capsule" fromto="0 0 0 0 0.26 0" size="0.012" material="metal"/>
+          <site name="foot2" pos="0 0.26 0" size="0.011" rgba="0.2 0.5 0.95 1"/>
+        </body>
+      </body>
+    </body>
+
+    <!-- 一个周期的足端轨迹（绿=支撑相，橙=摆动相） -->
+    <geom name="trail0" type="sphere" pos="-0.1000 0.0700 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail1" type="sphere" pos="-0.1000 0.0681 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail2" type="sphere" pos="-0.1000 0.0661 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail3" type="sphere" pos="-0.1000 0.0642 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail4" type="sphere" pos="-0.1000 0.0622 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail5" type="sphere" pos="-0.1000 0.0603 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail6" type="sphere" pos="-0.1000 0.0583 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail7" type="sphere" pos="-0.1000 0.0564 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail8" type="sphere" pos="-0.1000 0.0544 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail9" type="sphere" pos="-0.1000 0.0525 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail10" type="sphere" pos="-0.1000 0.0506 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail11" type="sphere" pos="-0.1000 0.0486 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail12" type="sphere" pos="-0.1000 0.0467 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail13" type="sphere" pos="-0.1000 0.0447 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail14" type="sphere" pos="-0.1000 0.0428 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail15" type="sphere" pos="-0.1000 0.0408 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail16" type="sphere" pos="-0.1000 0.0389 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail17" type="sphere" pos="-0.1000 0.0369 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail18" type="sphere" pos="-0.1000 0.0350 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail19" type="sphere" pos="-0.1000 0.0331 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail20" type="sphere" pos="-0.1000 0.0311 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail21" type="sphere" pos="-0.1000 0.0292 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail22" type="sphere" pos="-0.1000 0.0272 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail23" type="sphere" pos="-0.1000 0.0253 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail24" type="sphere" pos="-0.1000 0.0233 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail25" type="sphere" pos="-0.1000 0.0214 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail26" type="sphere" pos="-0.1000 0.0194 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail27" type="sphere" pos="-0.1000 0.0175 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail28" type="sphere" pos="-0.1000 0.0156 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail29" type="sphere" pos="-0.1000 0.0136 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail30" type="sphere" pos="-0.1000 0.0117 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail31" type="sphere" pos="-0.1000 0.0097 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail32" type="sphere" pos="-0.1000 0.0078 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail33" type="sphere" pos="-0.1000 0.0058 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail34" type="sphere" pos="-0.1000 0.0039 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail35" type="sphere" pos="-0.1000 0.0019 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail36" type="sphere" pos="-0.1000 0.0000 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail37" type="sphere" pos="-0.1000 -0.0019 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail38" type="sphere" pos="-0.1000 -0.0039 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail39" type="sphere" pos="-0.1000 -0.0058 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail40" type="sphere" pos="-0.1000 -0.0078 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail41" type="sphere" pos="-0.1000 -0.0097 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail42" type="sphere" pos="-0.1000 -0.0117 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail43" type="sphere" pos="-0.1000 -0.0136 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail44" type="sphere" pos="-0.1000 -0.0156 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail45" type="sphere" pos="-0.1000 -0.0175 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail46" type="sphere" pos="-0.1000 -0.0194 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail47" type="sphere" pos="-0.1000 -0.0214 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail48" type="sphere" pos="-0.1000 -0.0233 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail49" type="sphere" pos="-0.1000 -0.0253 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail50" type="sphere" pos="-0.1000 -0.0272 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail51" type="sphere" pos="-0.1000 -0.0292 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail52" type="sphere" pos="-0.1000 -0.0311 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail53" type="sphere" pos="-0.1000 -0.0331 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail54" type="sphere" pos="-0.1000 -0.0350 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail55" type="sphere" pos="-0.1000 -0.0369 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail56" type="sphere" pos="-0.1000 -0.0389 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail57" type="sphere" pos="-0.1000 -0.0408 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail58" type="sphere" pos="-0.1000 -0.0428 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail59" type="sphere" pos="-0.1000 -0.0447 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail60" type="sphere" pos="-0.1000 -0.0467 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail61" type="sphere" pos="-0.1000 -0.0486 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail62" type="sphere" pos="-0.1000 -0.0506 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail63" type="sphere" pos="-0.1000 -0.0525 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail64" type="sphere" pos="-0.1000 -0.0544 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail65" type="sphere" pos="-0.1000 -0.0564 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail66" type="sphere" pos="-0.1000 -0.0583 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail67" type="sphere" pos="-0.1000 -0.0603 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail68" type="sphere" pos="-0.1000 -0.0622 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail69" type="sphere" pos="-0.1000 -0.0642 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail70" type="sphere" pos="-0.1000 -0.0661 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail71" type="sphere" pos="-0.1000 -0.0681 -0.2740" size="0.0022" rgba="0.25 0.65 0.3 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail72" type="sphere" pos="-0.1000 -0.0700 -0.2740" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail73" type="sphere" pos="-0.1000 -0.0719 -0.2739" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail74" type="sphere" pos="-0.1000 -0.0737 -0.2735" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail75" type="sphere" pos="-0.1000 -0.0753 -0.2729" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail76" type="sphere" pos="-0.1000 -0.0766 -0.2720" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail77" type="sphere" pos="-0.1000 -0.0775 -0.2709" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail78" type="sphere" pos="-0.1000 -0.0779 -0.2696" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail79" type="sphere" pos="-0.1000 -0.0779 -0.2681" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail80" type="sphere" pos="-0.1000 -0.0773 -0.2665" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail81" type="sphere" pos="-0.1000 -0.0761 -0.2647" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail82" type="sphere" pos="-0.1000 -0.0744 -0.2629" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail83" type="sphere" pos="-0.1000 -0.0721 -0.2610" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail84" type="sphere" pos="-0.1000 -0.0692 -0.2590" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail85" type="sphere" pos="-0.1000 -0.0657 -0.2570" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail86" type="sphere" pos="-0.1000 -0.0617 -0.2551" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail87" type="sphere" pos="-0.1000 -0.0572 -0.2533" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail88" type="sphere" pos="-0.1000 -0.0521 -0.2515" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail89" type="sphere" pos="-0.1000 -0.0467 -0.2499" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail90" type="sphere" pos="-0.1000 -0.0408 -0.2484" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail91" type="sphere" pos="-0.1000 -0.0345 -0.2471" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail92" type="sphere" pos="-0.1000 -0.0280 -0.2460" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail93" type="sphere" pos="-0.1000 -0.0212 -0.2451" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail94" type="sphere" pos="-0.1000 -0.0143 -0.2445" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail95" type="sphere" pos="-0.1000 -0.0072 -0.2441" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail96" type="sphere" pos="-0.1000 0.0000 -0.2440" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail97" type="sphere" pos="-0.1000 0.0072 -0.2441" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail98" type="sphere" pos="-0.1000 0.0143 -0.2445" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail99" type="sphere" pos="-0.1000 0.0212 -0.2451" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail100" type="sphere" pos="-0.1000 0.0280 -0.2460" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail101" type="sphere" pos="-0.1000 0.0345 -0.2471" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail102" type="sphere" pos="-0.1000 0.0408 -0.2484" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail103" type="sphere" pos="-0.1000 0.0467 -0.2499" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail104" type="sphere" pos="-0.1000 0.0521 -0.2515" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail105" type="sphere" pos="-0.1000 0.0572 -0.2533" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail106" type="sphere" pos="-0.1000 0.0617 -0.2551" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail107" type="sphere" pos="-0.1000 0.0657 -0.2570" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail108" type="sphere" pos="-0.1000 0.0692 -0.2590" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail109" type="sphere" pos="-0.1000 0.0721 -0.2610" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail110" type="sphere" pos="-0.1000 0.0744 -0.2629" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail111" type="sphere" pos="-0.1000 0.0761 -0.2647" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail112" type="sphere" pos="-0.1000 0.0773 -0.2665" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail113" type="sphere" pos="-0.1000 0.0779 -0.2681" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail114" type="sphere" pos="-0.1000 0.0779 -0.2696" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail115" type="sphere" pos="-0.1000 0.0775 -0.2709" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail116" type="sphere" pos="-0.1000 0.0766 -0.2720" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail117" type="sphere" pos="-0.1000 0.0753 -0.2729" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail118" type="sphere" pos="-0.1000 0.0737 -0.2735" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+    <geom name="trail119" type="sphere" pos="-0.1000 0.0719 -0.2739" size="0.0022" rgba="0.95 0.55 0.1 0.9" contype="0" conaffinity="0"/>
+  </worldbody>
+</mujoco>

@@ -57,3 +57,35 @@ $$kp_{\text{rotor}} = \frac{kp_{\text{output}}}{r^2}$$
 $$kd_{\text{rotor}} = \frac{kd_{\text{output}}}{r^2}$$
 
 This conversion relationship is demonstrated in the example `example_a1_motor_output.cpp`.By the way, in the example `example_a1_motor_output.cpp`, the kp on the rotor side is additionally divided by 26.07, and the kd on the rotor side is additionally multiplied by 100.0. These are magic numbers for the A1 and B1 motor. When controlling other motors, there is no need to consider these additional steps.
+
+### Simulation gait (custom)
+
+This repository also contains a MuJoCo-based simulation of the 8-legged robot with a
+low-speed / low-frequency straight-line gait. See [docs/gait.md](docs/gait.md).
+
+Quick start:
+
+```bash
+./run_sim.sh                                  # self-drawn MuJoCo window
+cd sim/official && ./build.sh && ./run.sh     # official MuJoCo simulate UI
+```
+
+### Two motors on one serial bus (custom example)
+
+`example/example_a1_motor_two.cpp` controls **two A1 motors (id 0 and id 1)** on the same
+serial port. It also has a `--sim` mode that emulates both motors in software, so the
+control loop can be verified without hardware.
+
+```bash
+# build
+cmake -S . -B build && cmake --build build --target example_a1_motor_two -j
+
+# run with two real motors on /dev/ttyUSB0 (needs sudo or dialout group)
+sudo ./build/example_a1_motor_two
+
+# no hardware: virtual motors, runs 400 cycles then exits
+./build/example_a1_motor_two --sim 400
+
+# custom serial port
+./build/example_a1_motor_two --port /dev/ttyUSB1
+```

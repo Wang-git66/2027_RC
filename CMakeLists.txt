@@ -26,6 +26,9 @@ target_link_libraries(example_b1_motor ${EXTRA_LIBS})
 add_executable(example_goM8010_6_motor example/example_goM8010_6_motor.cpp)
 target_link_libraries(example_goM8010_6_motor ${EXTRA_LIBS})
 
+add_executable(leg_gait_real example/example_leg_gait_real.cpp)
+target_link_libraries(leg_gait_real ${EXTRA_LIBS})
+
 add_executable(changeID example/changeID.cpp)
 target_link_libraries(changeID ${EXTRA_LIBS})
 
