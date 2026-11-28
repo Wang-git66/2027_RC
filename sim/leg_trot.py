@@ -343,7 +343,7 @@ def main():
     dt = float(m.opt.timestep)
     t_wall0 = _time.monotonic()
     k = 0
-    print("状态机：HOME -> PRE_TUCK -> FORWARD -> TROT")
+    print("状态机：HOME -> PRE_TUCK(四腿抬起) -> SETUP(对角A前迈/对角B后撑) -> TROT")
 
     while True:
         if args.gif or args.duration > 0:
@@ -368,12 +368,16 @@ def main():
                 d.ctrl[act(L, "rear")] = (1 - u) * q_home[L][0] + u * q_pre[L][0]
                 d.ctrl[act(L, "front")] = (1 - u) * q_home[L][1] + u * q_pre[L][1]
             if el >= args.pre_tuck_time:
-                STATE = "FORWARD"; t_state = t; print("[状态] FORWARD")
-        elif STATE == "FORWARD":
+                STATE = "SETUP"; t_state = t; print("[状态] SETUP（对角 A 前迈 / 对角 B 后撑）")
+        elif STATE == "SETUP":
+            # 对角 A（FL/RR）向前迈到相位 0.90，对角 B（FR/RL）向后撑到相位 0.40
             u = smooth(el / max(args.forward_time, 1e-3))
             for L in LEGS:
-                d.ctrl[act(L, "rear")] = (1 - u) * q_pre[L][0] + u * q_fwd[L][0]
-                d.ctrl[act(L, "front")] = (1 - u) * q_pre[L][1] + u * q_fwd[L][1]
+                off = 0.0 if args.no_trot else PHASE_OFFSET[L]
+                ph = (0.90 + off) % 1.0
+                idx = int(ph * len(rows)) % len(rows)
+                d.ctrl[act(L, "rear")] = (1 - u) * q_pre[L][0] + u * Q[L][idx, 0]
+                d.ctrl[act(L, "front")] = (1 - u) * q_pre[L][1] + u * Q[L][idx, 1]
             if el >= args.forward_time:
                 STATE = "TROT"; t_state = t; print("[状态] TROT")
         else:
