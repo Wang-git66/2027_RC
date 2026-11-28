@@ -66,7 +66,9 @@ def main():
     ap.add_argument("--k-raibert", type=float, default=0.08)
     ap.add_argument("--swing-curve", default="bezier", choices=["bezier", "quintic"],
                     help="摆动足端轨迹：bezier=三次贝塞尔（默认），quintic=旧的直线+sin^2")
-    ap.add_argument("--tuck", type=float, default=0.03,
+    ap.add_argument("--cock", type=float, default=0.02,
+                    help="摆动前半段足端先往后兜多少 m（增大膝关节扫角，不改变步长）")
+    ap.add_argument("--tuck", type=float, default=0.04,
                     help="摆动中段把足端朝髋部收多少 m（相当于小臂收缩/收腿）")
     ap.add_argument("--bz-ctrl", type=float, default=0.30,
                     help="贝塞尔控制点的纵向提前量（占步长比例）")
@@ -534,6 +536,10 @@ def main():
                         p = a + (b - a) * s5
                         p[2] = (1 - s5) * a[2] + s5 * z_ground \
                             + args.lift * np.sin(np.pi * u_ph) ** 2
+                # 先往后兜：只有前半段，u=0.25 处最大，u=0.5 回到 0
+                if args.cock > 0 and u_ph < 0.5:
+                    p = np.array(p, float)
+                    p[1] -= args.cock * np.sin(2.0 * np.pi * u_ph)
                 # 收腿：中段把足端朝髋正下方收 tuck（4u(1-u) 是 0→1→0 的钟形）
                 if args.tuck > 0:
                     bell = 4.0 * u_ph * (1.0 - u_ph)
@@ -583,6 +589,16 @@ def main():
             fallen = True
             print(f"  !! 翻倒 t={t:.2f}s z={d.qpos[2]:.3f} roll={np.degrees(roll):.0f}°")
             break
+        if args.verbose and step % 5 == 0:
+            for L in LEGS:
+                if not stance_of(L, t_gait):
+                    hp = hip_now(L)
+                    fp = d.site_xpos[legs[L].site]
+                    ext = float(np.linalg.norm(fp[1:3] - hp[1:3]))
+                    u = (phase_of(L, t_gait) - duty) / (1.0 - duty)
+                    q1 = d.qpos[legs[L].adr[0]]; q2 = d.qpos[legs[L].adr[1]]
+                    print(f"      SW {L} u={u:4.2f} 伸腿长度={ext*1000:5.1f}mm "
+                          f"足端z={fp[2]*1000:5.1f} q1-q2={np.degrees(q1-q2):+6.1f}°")
         if args.verbose and step % 10 == 0:
             L0 = "FL"
             print(f"    t={t:5.2f} FL{'S' if stance_of(L0,t_gait) else 'w'} "
