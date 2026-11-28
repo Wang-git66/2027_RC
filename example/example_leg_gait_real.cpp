@@ -98,6 +98,8 @@ int main(int argc, char** argv) {
     int calib = 0;
     bool dry = false, read_only = false, save_home = false, use_home_file = true;
     bool lock_off = false;
+    bool only_pretuck = false;
+    bool assume_home = true;
     bool off_from_cli = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -129,6 +131,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--pre-tuck-z")) { if (auto v = next()) pre_tuck_z = std::atof(v); }
         else if (!std::strcmp(a, "--pre-tuck-time")) { if (auto v = next()) pre_tuck_time = std::atof(v); }
         else if (!std::strcmp(a, "--forward-time")) { if (auto v = next()) forward_time = std::atof(v); }
+        else if (!std::strcmp(a, "--only-pretuck")) { only_pretuck = true; }
+        else if (!std::strcmp(a, "--no-assume-home")) { assume_home = false; }
         else if (!std::strcmp(a, "--rotate-deg")) { if (auto v = next()) rotate_deg = std::atof(v); }
         else if (!std::strcmp(a, "--smooth")) { if (auto v = next()) smooth_tau = std::atof(v); }
         else if (!std::strcmp(a, "--step-height")) { if (auto v = next()) step_height = std::atof(v); }
@@ -166,7 +170,24 @@ int main(int argc, char** argv) {
     if (!ikAt(0.0, tuck_z, &tuck1, &tuck2)) { std::printf("收腿逆解失败\n"); return 2; }
     if (!ikAt(0.0, land_z, &land1, &land2)) { std::printf("落地逆解失败\n"); return 2; }
     double pre1, pre2;
-    if (!ikAt(0.0, pre_tuck_z, &pre1, &pre2)) { std::printf("小幅收腿逆解失败\n"); return 2; }
+    {
+        // 优先用「实测保存的收腿姿态」~/.leg_gait_pretuck.txt（θ1 θ2 单位：度）
+        bool loaded = false;
+        if (FILE* f = std::fopen("/home/wh/.leg_gait_pretuck.txt", "r")) {
+            double a = 0, b = 0;
+            if (std::fscanf(f, "%lf %lf", &a, &b) == 2) {
+                pre1 = a * M_PI / 180.0;
+                pre2 = b * M_PI / 180.0;
+                loaded = true;
+                std::printf("  收腿姿态来自文件：θ1=%+.1f° θ2=%+.1f°\n", a, b);
+            }
+            std::fclose(f);
+        }
+        if (!loaded && !ikAt(0.0, pre_tuck_z, &pre1, &pre2)) {
+            std::printf("小幅收腿逆解失败\n");
+            return 2;
+        }
+    }
     const LegSample reach = sampleAt(0.90);
     const LegSample stand = sampleAt(0.30);
 
@@ -261,6 +282,32 @@ int main(int argc, char** argv) {
     }
     std::printf("  实际位置: θ1=%+.1f°  θ2=%+.1f°\n",
                 th_actual1 * 180 / M_PI, th_actual2 * 180 / M_PI);
+
+    // 若启用 assume_home：把「启动时的实际姿态」当作定死的 home，反推零点
+    // （适用于每次启动前都把腿摆在 home 的用法；断电后编码器零点变化也不影响）
+    if (assume_home) {
+        const double s1 = (sign1 > 0) ? 1.0 : -1.0;
+        const double s2 = (sign2 > 0) ? 1.0 : -1.0;
+        if (use_home_file) {
+            if (FILE* f = std::fopen(home_path, "r")) {
+                double a = 0, b = 0;
+                if (std::fscanf(f, "%lf %lf", &a, &b) == 2) {
+                    const double h1 = a * M_PI / 180.0;
+                    const double h2 = b * M_PI / 180.0;
+                    const double n1 = h1 - data[0].q / (s1 * gear);
+                    const double n2 = h2 - data[1].q / (s2 * gear);
+                    if (std::fabs(n1 - off1) > 0.02 || std::fabs(n2 - off2) > 0.02) {
+                        std::printf("  [assume-home] 当前姿态视为 home，零点自动修正："
+                                    "off1 %+.4f -> %+.4f, off2 %+.4f -> %+.4f\n",
+                                    off1, n1, off2, n2);
+                    }
+                    off1 = n1;
+                    off2 = n2;
+                }
+                std::fclose(f);
+            }
+        }
+    }
 
     // home：优先用文件（定死的位置）
     double th_start1 = th_actual1, th_start2 = th_actual2;
@@ -368,6 +415,7 @@ int main(int argc, char** argv) {
     bool resetting = false;
     int ik_fail = 0;
     double gait_phase0 = 0.30;
+    double fwd1 = th_start1, fwd2 = th_start2;
     double reset_th1 = th_actual1, reset_th2 = th_actual2;
 
     std::printf("状态机：GOTO_HOME -> PRE_TUCK(小收) -> FORWARD(前伸) -> GAIT -> RESET\n");
@@ -392,17 +440,23 @@ int main(int argc, char** argv) {
             const double u = smooth(el / T);
             th1 = (1 - u) * th_actual1 + u * th_start1;
             th2 = (1 - u) * th_actual2 + u * th_start2;
-            if (el >= T) { state = "PRE_TUCK"; state_t0 = t; std::printf("[状态] PRE_TUCK（小幅收腿）\n"); }
+            if (el >= T) { state = "PRE_TUCK"; state_t0 = t; std::printf("[状态] PRE_TUCK（先小收腿）\n"); }
 
         } else if (!std::strcmp(state, "PRE_TUCK")) {
-            // 先收一小部分（足端从站高抬到 pre_tuck_z）
+            // 第一段：先小收腿（足端从站高抬到 pre_tuck_z）
             const double k = smooth(el / (pre_tuck_time > 1e-3 ? pre_tuck_time : 1e-3));
             th1 = (1 - k) * th_start1 + k * pre1;
             th2 = (1 - k) * th_start2 + k * pre2;
-            if (el >= pre_tuck_time) { state = "FORWARD"; state_t0 = t; std::printf("[状态] FORWARD（前伸）\n"); }
+            if (el >= pre_tuck_time) {
+                if (only_pretuck) { state = "HOLD_PRE"; state_t0 = t; std::printf("[状态] HOLD_PRE（停在收腿位，观察方向）\n"); }
+                else { state = "FORWARD"; state_t0 = t; std::printf("[状态] FORWARD（再前伸）\n"); }
+            }
+
+        } else if (!std::strcmp(state, "HOLD_PRE")) {
+            th1 = pre1; th2 = pre2;
 
         } else if (!std::strcmp(state, "FORWARD")) {
-            // 从收腿位向前伸到摆动位（相位 0.90），再进入步态
+            // 第二段：从前收位伸到摆动相位 0.90，再进入步态
             const double k = smooth(el / (forward_time > 1e-3 ? forward_time : 1e-3));
             double g1, g2;
             if (!gaitTheta(0.90, g1, g2)) { g1 = reach.theta1; g2 = reach.theta2; }
