@@ -337,13 +337,51 @@ def main():
     if args.free:
         p0 = d.qpos[0:3].copy()
     period = 1.0 / max(args.speed, 1e-6)
-    STATE = "HOME"
+
+    # ---- 起步关键帧（Catmull-Rom，速度连续）----
+    t0 = 0.0
+    t1 = t0 + args.home_time
+    t2 = t1 + args.pre_tuck_time
+    t3 = t2 + args.forward_time
+    NK = []
+    for L in LEGS:
+        setup_idx = int(((0.90 + (0.0 if args.no_trot else PHASE_OFFSET[L])) % 1.0) * len(rows)) % len(rows)
+        q_setup = Q[L][setup_idx]
+        if (not args.no_trot) and PHASE_OFFSET[L] == 0.0:
+            q_mid = q_pre[L]      # 对角 A：先收腿
+        else:
+            q_mid = q_home[L]     # 对角 B：原地不动
+        NK.append((L, [(t0, q_home[L]), (t1, q_home[L]), (t2, q_mid), (t3, q_setup)]))
+
+    def cr(keys, t):
+        """非均匀 Catmull-Rom（三次 Hermite，端点切线用差分）"""
+        ts = [k[0] for k in keys]
+        if t <= ts[0]:
+            return keys[0][1]
+        if t >= ts[-1]:
+            return keys[-1][1]
+        i = max(i for i in range(len(ts) - 1) if ts[i] <= t)
+        p1, p2 = keys[i][1], keys[i + 1][1]
+        dt = ts[i + 1] - ts[i]
+        u = (t - ts[i]) / dt
+        p0 = keys[max(i - 1, 0)][1]
+        p3 = keys[min(i + 2, len(keys) - 1)][1]
+        m1 = (p2 - p0) / (ts[i + 1] - ts[max(i - 1, 0)]) * dt
+        m2 = (p3 - p1) / (ts[min(i + 2, len(keys) - 1)] - ts[i]) * dt
+        h00 = 2 * u**3 - 3 * u**2 + 1
+        h10 = u**3 - 2 * u**2 + u
+        h01 = -2 * u**3 + 3 * u**2
+        h11 = u**3 - u**2
+        return h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
+
+    STATE = "START"
     t_state = 0.0
     tv = 0.0
     dt = float(m.opt.timestep)
     t_wall0 = _time.monotonic()
     k = 0
-    print("状态机：HOME -> PRE_TUCK(四腿抬起) -> SETUP(对角A前迈/对角B后撑) -> TROT")
+    print("起步：HOME -> (对角A收腿) -> 对角A前迈/对角B后撑 -> TROT（Catmull-Rom 连续）")
+    print(f"  时间：home {args.home_time:.1f}s  收腿 {args.pre_tuck_time:.1f}s  入位 {args.forward_time:.1f}s")
 
     while True:
         if args.gif or args.duration > 0:
@@ -353,34 +391,19 @@ def main():
             t = _time.monotonic() - t_wall0
         if args.duration > 0 and t > args.duration:
             break
-        el = t - t_state
 
-        if STATE == "HOME":
-            u = smooth(el / max(args.home_time, 1e-3))
-            for L in LEGS:
-                d.ctrl[act(L, "rear")] = u * q_home[L][0]
-                d.ctrl[act(L, "front")] = u * q_home[L][1]
-            if el >= args.home_time:
-                STATE = "PRE_TUCK"; t_state = t; print("[状态] PRE_TUCK")
-        elif STATE == "PRE_TUCK":
-            u = smooth(el / max(args.pre_tuck_time, 1e-3))
-            for L in LEGS:
-                d.ctrl[act(L, "rear")] = (1 - u) * q_home[L][0] + u * q_pre[L][0]
-                d.ctrl[act(L, "front")] = (1 - u) * q_home[L][1] + u * q_pre[L][1]
-            if el >= args.pre_tuck_time:
-                STATE = "SETUP"; t_state = t; print("[状态] SETUP（对角 A 前迈 / 对角 B 后撑）")
-        elif STATE == "SETUP":
-            # 对角 A（FL/RR）向前迈到相位 0.90，对角 B（FR/RL）向后撑到相位 0.40
-            u = smooth(el / max(args.forward_time, 1e-3))
-            for L in LEGS:
-                off = 0.0 if args.no_trot else PHASE_OFFSET[L]
-                ph = (0.90 + off) % 1.0
-                idx = int(ph * len(rows)) % len(rows)
-                d.ctrl[act(L, "rear")] = (1 - u) * q_pre[L][0] + u * Q[L][idx, 0]
-                d.ctrl[act(L, "front")] = (1 - u) * q_pre[L][1] + u * Q[L][idx, 1]
-            if el >= args.forward_time:
-                STATE = "TROT"; t_state = t; print("[状态] TROT")
+        if STATE == "START":
+            if t <= t3:
+                for L, keys in NK:
+                    qq = cr(keys, t)
+                    d.ctrl[act(L, "rear")] = qq[0]
+                    d.ctrl[act(L, "front")] = qq[1]
+            else:
+                STATE = "TROT"
+                t_state = t3
+                print("[状态] TROT（开始对角步态）")
         else:
+            el = t - t_state
             # 机身稳定外环：高度 + 姿态 -> 每条腿的足端竖直修正 -> 关节修正
             corr = {}
             if args.free:
