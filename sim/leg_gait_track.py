@@ -30,12 +30,13 @@ R1, R2 = 0.2608, 0.2603   # 两条小腿（膝 -> 闭链点）的实测长度
 TRAIL_N = 400
 
 
-def gait_rows(hz=300, v_base=0.0):
+def gait_rows(hz=300, v_base=0.0, step_height=0.08):
     exe = os.path.join(HERE, "leg_one")
     path = os.path.join(tempfile.gettempdir(), "leg_track.csv")
     cmd = [exe, "--csv", path, "--hz", str(hz), "--cycles", "1"]
     if v_base > 0:
         cmd += ["--v-base", str(v_base)]
+    cmd += ["--step-height", str(step_height)]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
     rows = []
     with open(path, newline="") as f:
@@ -110,6 +111,10 @@ def main():
                     help="从落地姿态向前上方伸推到位用多少秒")
     ap.add_argument("--reach-z", type=float, default=-0.254,
                     help="伸推目标的足端高度（相对髋，默认 -0.254 = 离地 2 cm）")
+    ap.add_argument("--rotate-sign", type=int, default=-1,
+                    help="旋转方向：-1 = 顺时针（和真机一致），+1 = 逆时针")
+    ap.add_argument("--step-height", type=float, default=0.08,
+                    help="抬脚高度（和真机 --step-height 一致）")
     ap.add_argument("--rotate-deg", type=float, default=270.0,
                     help="把整个 D 形轨迹在平面内旋转（和真机一致，默认 270）")
     ap.add_argument("--pretuck-scale", type=float, default=1.15,
@@ -123,7 +128,7 @@ def main():
                     help="到位后保持多少秒再开始步态（默认 1 s）")
     args = ap.parse_args()
 
-    rows = gait_rows(v_base=args.v_base)
+    rows = gait_rows(v_base=args.v_base, step_height=args.step_height)
     ph = np.array([r["phase"] for r in rows])
     ty = np.array([r["y"] for r in rows])
     tz = np.array([r["z"] for r in rows])
@@ -216,7 +221,7 @@ def main():
     foot_of(0.0, 0.0)
 
     # ---- 与真机一致的平面内旋转（绕支撑线中点 (0, kStandZ)）----
-    rot = -args.rotate_deg * np.pi / 180.0
+    rot = args.rotate_sign * args.rotate_deg * np.pi / 180.0
     cr, sr = np.cos(rot), np.sin(rot)
     KSTAND = -0.274
     dy0 = ty.copy()

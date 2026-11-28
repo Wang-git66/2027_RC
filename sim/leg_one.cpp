@@ -152,6 +152,8 @@ int main(int argc, char** argv) {
             table = false;
         } else if (!std::strcmp(a, "--v-base") && i + 1 < argc) {
             v_base = std::atof(argv[++i]);
+        } else if (!std::strcmp(a, "--step-height") && i + 1 < argc) {
+            setStepHeight(std::atof(argv[++i]));
         } else if (!std::strcmp(a, "--step") && i + 1 < argc) {
             step = std::atof(argv[++i]);
         } else if (!std::strcmp(a, "--ascii")) {

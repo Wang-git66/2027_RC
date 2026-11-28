@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""四条腿对角步态（trot）：FL+RR 同相，FR+RL 反相（相位差 0.5，支撑/摆动互换）。
+
+与真机单腿程序共用同一套足端轨迹（sim/leg_one --csv），并对每条腿做独立的逆解，
+所以四条腿的运动在各自腿平面内是同一形状，只是相位错开——对角腿同步、
+另外一对正好处于支撑相、足端朝相反方向移动。
+
+用法：
+  python3 sim/leg_trot.py --base-z 0.34 --speed 0.5 --v-base 0.20 --amp 0.7 \
+      --step-height 0.08 --rotate-deg 270 --view
+  python3 sim/leg_trot.py ... --gif /tmp/trot.gif --duration 6
+  python3 sim/leg_trot.py ... --check
+"""
+import argparse
+import csv
+import os
+import subprocess
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = os.path.join(HERE, "..", "models", "generated_robot-mjcf_realModel", "robot_floor.xml")
+R1, R2 = 0.2608, 0.2603
+LEGS = ["FL", "FR", "RL", "RR"]
+PHASE_OFFSET = {"FL": 0.0, "RR": 0.0, "FR": 0.5, "RL": 0.5}
+
+
+def gait_rows(hz=300, v_base=0.2, step_height=0.08):
+    exe = os.path.join(HERE, "leg_one")
+    path = os.path.join(tempfile.gettempdir(), "leg_trot.csv")
+    cmd = [exe, "--csv", path, "--hz", str(hz), "--cycles", "1",
+           "--v-base", str(v_base), "--step-height", str(step_height)]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    with open(path, newline="") as f:
+        return [{k: float(v) for k, v in r.items()} for r in csv.DictReader(f)]
+
+
+def build(base_z, stand):
+    src = open(MODEL, encoding="utf-8").read()
+    src = src.replace('<freejoint name="stackforce_free_root_0"/>', "")
+    src = src.replace('<body name="base_link" pos="0 0 0">',
+                      f'<body name="base_link" pos="0 0 {base_z}">', 1)
+    import re
+    src = re.sub(r'<joint name="([^"]*)" type="hinge"',
+                 lambda m: f'<joint name="{m.group(1)}" type="hinge" damping="0.4"', src)
+    acts = ["  <actuator>"]
+    for leg in LEGS:
+        for k in ("rear", "front"):
+            jn = f"{leg}_thigh_{k}_joint"
+            src = re.sub(rf'(<joint name="{jn}"[^>]*)actuatorfrcrange="-?[0-9.]+ -?[0-9.]+"',
+                         r'\1actuatorfrcrange="-60 60"', src)
+            acts.append(f'    <position name="act_{leg}_{k}" joint="{jn}" kp="40" kv="2" forcerange="-60 60"/>')
+    acts.append("  </actuator>")
+    src = re.sub(r'<key name="home" qpos="[^"]*"/>', '<key name="home" qpos="' + ' '.join(['0'] * 16) + '"/>', src)
+    if stand:
+        plate_z = base_z - 0.095
+        post_h = max(plate_z - 0.02, 0.02)
+        src = src.replace('<worldbody>', (
+            f'<worldbody>\n'
+            f'    <geom name="stand_post" type="cylinder" size="0.045 {post_h/2:.4f}" '
+            f'pos="0 0 {post_h/2:.4f}" rgba="0.35 0.40 0.46 1" contype="0" conaffinity="0"/>\n'
+            f'    <geom name="stand_plate" type="box" size="0.13 0.19 0.012" '
+            f'pos="0 0 {plate_z:.4f}" rgba="0.45 0.50 0.56 1" contype="0" conaffinity="0"/>\n'), 1)
+    src = src.replace("</mujoco>", "\n".join(acts) + "\n</mujoco>")
+    out = os.path.join(os.path.dirname(MODEL), "_leg_trot.xml")
+    open(out, "w", encoding="utf-8").write(src)
+    return out
+
+
+class LegIK:
+    def __init__(self, m, d, name):
+        import mujoco
+        self.m, self.d = m, d
+        self.name = name
+        j1 = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{name}_thigh_rear_joint")
+        j2 = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{name}_thigh_front_joint")
+        self.adr = [m.jnt_qposadr[j1], m.jnt_qposadr[j2]]
+        self.kb = []
+        for jid in (j1, j2):
+            b = m.jnt_bodyid[jid]
+            self.kb.append([i for i in range(m.nbody) if m.body_parentid[i] == b][0])
+        mujoco.mj_forward(m, d)
+        self.hip = 0.5 * (d.xanchor[j1] + d.xanchor[j2])
+        self.site = None
+        self.last = None
+
+    def cands(self, q1, q2):
+        import mujoco
+        self.d.qpos[self.adr[0]], self.d.qpos[self.adr[1]] = q1, q2
+        mujoco.mj_kinematics(self.m, self.d)
+        k1 = self.d.xpos[self.kb[0]] - self.hip
+        k2 = self.d.xpos[self.kb[1]] - self.hip
+        dv = k2 - k1
+        dist = np.linalg.norm(dv)
+        if dist < 1e-9 or dist > R1 + R2:
+            return []
+        u = dv / dist
+        a = (R1 * R1 - R2 * R2 + dist * dist) / (2 * dist)
+        h2 = R1 * R1 - a * a
+        if h2 < 0:
+            return []
+        h = np.sqrt(h2)
+        c = k1 + a * u
+        e = np.array([0.0, 0.0, 1.0]) - np.dot([0.0, 0.0, 1.0], u) * u
+        n = np.linalg.norm(e)
+        if n < 1e-6:
+            e = np.array([0.0, 1.0, 0.0]) - np.dot([0.0, 1.0, 0.0], u) * u
+            n = np.linalg.norm(e)
+        e /= n
+        return [c + h * e, c - h * e]
+
+    def foot(self, q1, q2):
+        cs = self.cands(q1, q2)
+        if not cs:
+            return None
+        if self.last is None:
+            return cs[int(np.argmin([c[2] for c in cs]))]
+        return cs[int(np.argmin([np.linalg.norm(c - self.last) for c in cs]))]
+
+    def ik(self, target, q0, iters=40):
+        q = np.array(q0, float)
+        for _ in range(iters):
+            f = self.foot(q[0], q[1])
+            if f is None:
+                return q
+            self.last = f
+            res = f[1:3] - target
+            if np.linalg.norm(res) < 1e-6:
+                break
+            J = np.zeros((2, 2))
+            for i in range(2):
+                dq = np.zeros(2); dq[i] = 1e-4
+                f2 = self.foot(q[0] + dq[0], q[1] + dq[1])
+                if f2 is None:
+                    return q
+                J[:, i] = (f2[1:3] - f[1:3]) / 1e-4
+            try:
+                step = np.linalg.solve(J, -res)
+            except np.linalg.LinAlgError:
+                break
+            q += np.clip(step, -0.3, 0.3)
+        return q
+
+
+def theta_to_foot(t1_deg, t2_deg):
+    L1, L2 = 0.135, 0.260
+    t1, t2 = np.radians(t1_deg), np.radians(t2_deg)
+    a = 0.5 * (t2 - t1)
+    eta = 0.5 * (t1 + t2)
+    r = L1 * np.cos(a) + np.sqrt(max(L2 * L2 - (L1 * np.sin(a)) ** 2, 0.0))
+    return np.array([r * np.cos(eta), r * np.sin(eta)])
+
+
+def load_pose(path, default):
+    try:
+        return np.array([float(x) for x in open(path).read().split()[:2]])
+    except Exception:
+        return np.array(default, float)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-z", type=float, default=0.34)
+    ap.add_argument("--stand", action="store_true")
+    ap.add_argument("--speed", type=float, default=0.5)
+    ap.add_argument("--amp", type=float, default=0.7)
+    ap.add_argument("--v-base", type=float, default=0.20)
+    ap.add_argument("--step-height", type=float, default=0.08)
+    ap.add_argument("--rotate-deg", type=float, default=270.0)
+    ap.add_argument("--rotate-sign", type=int, default=-1)
+    ap.add_argument("--pretuck-scale", type=float, default=1.15)
+    ap.add_argument("--home-time", type=float, default=3.0)
+    ap.add_argument("--pre-tuck-time", type=float, default=0.6)
+    ap.add_argument("--forward-time", type=float, default=0.8)
+    ap.add_argument("--gif", default="")
+    ap.add_argument("--duration", type=float, default=0.0)
+    ap.add_argument("--view", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--no-trot", action="store_true", help="四条腿同相（不是对角步态）")
+    args = ap.parse_args()
+
+    import mujoco
+
+    rows = gait_rows(v_base=args.v_base, step_height=args.step_height)
+    ty0 = np.array([r["y"] for r in rows])
+    tz0 = np.array([r["z"] for r in rows])
+
+    rot = args.rotate_sign * args.rotate_deg * np.pi / 180.0
+    c, s = np.cos(rot), np.sin(rot)
+    K = -0.274
+    dy, dz = ty0.copy(), tz0.copy() - K
+    ty = c * dy - s * dz
+    tz = K + (s * dy + c * dz)
+
+    path = build(args.base_z, args.stand)
+    m = mujoco.MjModel.from_xml_path(path)
+    d = mujoco.MjData(m)
+    legs = {L: LegIK(m, d, L) for L in LEGS}
+    # 闭链点 site 没有腿名前缀：按“离哪条腿的髋最近”分配
+    site_ids = [i for i in range(m.nsite)
+                if "closure" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SITE, i) or "")]
+    for _ in range(len(LEGS)):
+        best = None
+        for L in LEGS:
+            if legs[L].site is not None:
+                continue
+            for si in site_ids:
+                dd = np.linalg.norm(d.site_xpos[si] - legs[L].hip)
+                if best is None or dd < best[0]:
+                    best = (dd, L, si)
+        if best is None:
+            break
+        _, L, si = best
+        legs[L].site = si
+        site_ids.remove(si)
+
+    # 每条腿的轨迹逆解
+    Q = {}
+    for L, leg in legs.items():
+        q = np.zeros(2)
+        QQ = np.zeros((len(rows), 2))
+        for i in range(len(rows)):
+            q = leg.ik(np.array([ty[i], tz[i]]), q)
+            QQ[i] = q
+        idx_stand = int(0.30 * len(rows)) % len(rows)
+        qs = QQ[idx_stand].copy()
+        Q[L] = qs + args.amp * (QQ - qs)
+        print(f"{L}: q1 {np.degrees(QQ[:,0]).min():+.1f}..{np.degrees(QQ[:,0]).max():+.1f}°  "
+              f"q2 {np.degrees(QQ[:,1]).min():+.1f}..{np.degrees(QQ[:,1]).max():+.1f}°")
+
+    repo = os.path.dirname(HERE)
+    th_home = load_pose(os.path.join(repo, "config", "home.txt"), [-25.5, -162.6])
+    th_pre = load_pose(os.path.join(repo, "config", "pretuck.txt"), [-50.3, -188.3])
+    p_home = theta_to_foot(*th_home)
+    p_pre = p_home + args.pretuck_scale * (theta_to_foot(*th_pre) - p_home)
+
+    q_home, q_pre, q_fwd = {}, {}, {}
+    for L, leg in legs.items():
+        leg.last = None
+        q_home[L] = leg.ik(p_home, np.zeros(2))
+        q_pre[L] = leg.ik(p_pre, q_home[L])
+        q_fwd[L] = Q[L][int(0.90 * len(rows)) % len(rows)]
+
+    print(f"home 足端 ({p_home[0]:+.3f},{p_home[1]:+.3f})   收腿 ({p_pre[0]:+.3f},{p_pre[1]:+.3f})")
+    print("相位：FL/RR = 0.0   FR/RL = 0.5（对角同步，另一对支撑相）")
+
+    if args.check:
+        def measure(qq_map, tgt):
+            # 四条腿同时给目标，跑 1500 步后读实际 footprint site
+            for _ in range(1500):
+                for L in LEGS:
+                    d.ctrl[act(L, "rear")] = qq_map[L][0]
+                    d.ctrl[act(L, "front")] = qq_map[L][1]
+                mujoco.mj_step(m, d)
+            mujoco.mj_forward(m, d)
+            out = {}
+            for L in LEGS:
+                leg = legs[L]
+                if leg.site is None:
+                    continue
+                p = d.site_xpos[leg.site] - leg.hip
+                out[L] = (p[1], p[2], np.linalg.norm(p[1:3] - tgt) * 1000)
+            return out
+        for name, qq_map, tgt in (("home", q_home, p_home), ("收腿", q_pre, p_pre)):
+            print(f"  -- {name} 目标 ({tgt[0]:+.3f},{tgt[1]:+.3f}) --")
+            for L, (y, z, e) in measure(qq_map, tgt).items():
+                print(f"     {L}: 实际 ({y:+.3f},{z:+.3f})  误差 {e:5.2f} mm")
+        return
+
+    viewer = None
+    renderer = None
+    cam = None
+    frames = []
+    if args.view:
+        import mujoco.viewer as mjv
+        viewer = mjv.launch_passive(m, d)
+    if args.gif:
+        renderer = mujoco.Renderer(m, height=480, width=640)
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.azimuth = 125.0
+        cam.elevation = -18.0
+        cam.distance = 1.5
+        cam.lookat[:] = [0.0, 0.0, 0.42]
+
+    import time as _time
+
+    def smooth(k):
+        k = min(max(k, 0.0), 1.0)
+        return k * k * (3 - 2 * k)
+
+    period = 1.0 / max(args.speed, 1e-6)
+    STATE = "HOME"
+    t_state = 0.0
+    tv = 0.0
+    dt = float(m.opt.timestep)
+    k = 0
+    print("状态机：HOME -> PRE_TUCK -> FORWARD -> TROT")
+
+    while True:
+        if args.gif:
+            t = tv
+            tv += dt
+        else:
+            t = _time.monotonic()
+        if args.duration > 0 and t > args.duration:
+            break
+        el = t - t_state
+
+        if STATE == "HOME":
+            u = smooth(el / max(args.home_time, 1e-3))
+            for L in LEGS:
+                d.ctrl[act(L, "rear")] = u * q_home[L][0]
+                d.ctrl[act(L, "front")] = u * q_home[L][1]
+            if el >= args.home_time:
+                STATE = "PRE_TUCK"; t_state = t; print("[状态] PRE_TUCK")
+        elif STATE == "PRE_TUCK":
+            u = smooth(el / max(args.pre_tuck_time, 1e-3))
+            for L in LEGS:
+                d.ctrl[act(L, "rear")] = (1 - u) * q_home[L][0] + u * q_pre[L][0]
+                d.ctrl[act(L, "front")] = (1 - u) * q_home[L][1] + u * q_pre[L][1]
+            if el >= args.pre_tuck_time:
+                STATE = "FORWARD"; t_state = t; print("[状态] FORWARD")
+        elif STATE == "FORWARD":
+            u = smooth(el / max(args.forward_time, 1e-3))
+            for L in LEGS:
+                d.ctrl[act(L, "rear")] = (1 - u) * q_pre[L][0] + u * q_fwd[L][0]
+                d.ctrl[act(L, "front")] = (1 - u) * q_pre[L][1] + u * q_fwd[L][1]
+            if el >= args.forward_time:
+                STATE = "TROT"; t_state = t; print("[状态] TROT")
+        else:
+            for L in LEGS:
+                off = 0.0 if args.no_trot else PHASE_OFFSET[L]
+                ph = (0.90 + el / period + off) % 1.0
+                idx = int(ph * len(rows)) % len(rows)
+                d.ctrl[act(L, "rear")] = Q[L][idx, 0]
+                d.ctrl[act(L, "front")] = Q[L][idx, 1]
+
+        mujoco.mj_step(m, d)
+        if renderer is not None and k % 20 == 0:
+            renderer.update_scene(d, camera=cam)
+            frames.append(renderer.render().copy())
+        if viewer is not None and k % 20 == 0:
+            viewer.sync()
+            if not viewer.is_running():
+                break
+        k += 1
+
+    if frames:
+        from PIL import Image
+        imgs = [Image.fromarray(f) for f in frames]
+        imgs[0].save(args.gif, save_all=True, append_images=imgs[1:], duration=40, loop=0)
+        print(f"GIF 已保存：{args.gif}（{len(imgs)} 帧）")
+
+
+def act(leg, k):
+    """actuator 编号：按 LEGS 顺序，每条腿两个（rear/front）"""
+    return LEGS.index(leg) * 2 + (0 if k == "rear" else 1)
+
+
+if __name__ == "__main__":
+    main()
