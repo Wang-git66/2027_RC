@@ -237,6 +237,20 @@ def main():
     errs = np.array(errs)
     print(f"轨迹 {len(rows)} 帧，逆解残差：最大 {np.nanmax(errs)*1000:.2f} mm，"
           f"平均 {np.nanmean(errs)*1000:.2f} mm")
+
+    # ---- 幅度缩放：和真机完全相同的规则 ----
+    # 真机: theta_cmd = theta_stand + amp*(theta_traj - theta_stand)
+    # 这里在关节角空间做同样的缩放（绕相位 0.30 的姿态）
+    idx_stand = int(0.30 * len(rows)) % len(rows)
+    q_stand = Q[idx_stand].copy()
+    Q = q_stand + args.amp * (Q - q_stand)
+    # 用缩放后的关节角反算足端，后续校验/轨迹线都用真实足端
+    for i in range(len(rows)):
+        f = foot_of(Q[i, 0], Q[i, 1])
+        if f is not None:
+            ty[i], tz[i] = f[1], f[2]
+    print(f"幅度 {args.amp*100:.0f}%：q1 {np.degrees(Q[:,0]).min():+.1f}..{np.degrees(Q[:,0]).max():+.1f}°  "
+          f"q2 {np.degrees(Q[:,1]).min():+.1f}..{np.degrees(Q[:,1]).max():+.1f}°")
     print(f"q(相位0) = ({np.degrees(Q[0][0]):+.1f}°, {np.degrees(Q[0][1]):+.1f}°)")
     print(f"关节角范围：q1 {np.degrees(Q[:,0]).min():+.1f}..{np.degrees(Q[:,0]).max():+.1f}°  "
           f"q2 {np.degrees(Q[:,1]).min():+.1f}..{np.degrees(Q[:,1]).max():+.1f}°")
@@ -276,42 +290,6 @@ def main():
 
     QK = [leg_qpos(Q[i, 0], Q[i, 1]) for i in range(len(Q))]
 
-    if args.check:
-        # 物理验证：给关节 PD 目标，静置后量实际足端
-        for p0 in (0.0, 0.3, 0.6, 0.8):
-            idx = int(p0 * len(rows)) % len(rows)
-            for _ in range(1500):
-                d.ctrl[0], d.ctrl[1] = Q[idx]
-                mujoco.mj_step(m, d)
-            mujoco.mj_forward(m, d)
-            got = (d.site_xpos[foot_site] - hip)[1:3]
-            tgt = np.array([ty[idx], tz[idx]])
-            print(f"  相位 {p0:.1f}: PD 实际({got[0]:+.3f},{got[1]:+.3f}) "
-                  f"目标({tgt[0]:+.3f},{tgt[1]:+.3f}) 误差 {np.linalg.norm(got-tgt)*1000:5.2f} mm")
-            kq = QK[idx]
-            if kq is not None:
-                d.qpos[adr1], d.qpos[adr2], d.qpos[ca1], d.qpos[ca2] = kq
-                mujoco.mj_forward(m, d)
-                gk = (d.site_xpos[foot_site] - hip)[1:3]
-                print(f"            运动学 实际({gk[0]:+.3f},{gk[1]:+.3f}) "
-                      f"误差 {np.linalg.norm(gk-tgt)*1000:5.2f} mm")
-        return
-
-    import mujoco.viewer as mjv
-
-    # 复位到第一帧
-    d.qpos[adr1], d.qpos[adr2] = Q[0]
-    mujoco.mj_forward(m, d)
-    viewer = mjv.launch_passive(m, d) if args.view else None
-    trail_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"trail{i}") for i in range(TRAIL_N)]
-    trail = deque(maxlen=TRAIL_N)
-
-    import time as _time
-
-    def smooth(k):
-        k = min(max(k, 0.0), 1.0)
-        return k * k * (3 - 2 * k)
-
     def theta_to_foot(t1_deg, t2_deg):
         """真机的关节角(deg) -> 足端坐标(y,z)，基于理想五连杆 L1=0.135 L2=0.260"""
         L1, L2 = 0.135, 0.260
@@ -345,6 +323,53 @@ def main():
     print(f"home   足端 ({p_home[0]:+.3f},{p_home[1]:+.3f})  q=({np.degrees(q_home[0]):+.1f}°,{np.degrees(q_home[1]):+.1f}°)")
     print(f"收腿   足端 ({p_pre[0]:+.3f},{p_pre[1]:+.3f})  q=({np.degrees(q_pre[0]):+.1f}°,{np.degrees(q_pre[1]):+.1f}°)  x{args.pretuck_scale}")
     print(f"前伸   相位0.90 q=({np.degrees(q_reach[0]):+.1f}°,{np.degrees(q_reach[1]):+.1f}°)")
+
+    if args.check:
+        # 物理验证：给关节 PD 目标，静置后量实际足端
+        for name, qq, tgt_pt in (("home", q_home, p_home),
+                                 ("收腿", q_pre, p_pre),
+                                 ("前伸", q_reach, np.array([ty[idx_reach], tz[idx_reach]]))):
+            d.qpos[:] = 0.0
+            for _ in range(2000):
+                d.ctrl[0], d.ctrl[1] = qq
+                mujoco.mj_step(m, d)
+            mujoco.mj_forward(m, d)
+            got = (d.site_xpos[foot_site] - hip)[1:3]
+            print(f"  [{name}] PD 实际({got[0]:+.3f},{got[1]:+.3f}) 目标({tgt_pt[0]:+.3f},{tgt_pt[1]:+.3f}) "
+                  f"误差 {np.linalg.norm(got-tgt_pt)*1000:5.2f} mm")
+        for p0 in (0.0, 0.3, 0.6, 0.8):
+            idx = int(p0 * len(rows)) % len(rows)
+            for _ in range(1500):
+                d.ctrl[0], d.ctrl[1] = Q[idx]
+                mujoco.mj_step(m, d)
+            mujoco.mj_forward(m, d)
+            got = (d.site_xpos[foot_site] - hip)[1:3]
+            tgt = np.array([ty[idx], tz[idx]])
+            print(f"  相位 {p0:.1f}: PD 实际({got[0]:+.3f},{got[1]:+.3f}) "
+                  f"目标({tgt[0]:+.3f},{tgt[1]:+.3f}) 误差 {np.linalg.norm(got-tgt)*1000:5.2f} mm")
+            kq = QK[idx]
+            if kq is not None:
+                d.qpos[adr1], d.qpos[adr2], d.qpos[ca1], d.qpos[ca2] = kq
+                mujoco.mj_forward(m, d)
+                gk = (d.site_xpos[foot_site] - hip)[1:3]
+                print(f"            运动学 实际({gk[0]:+.3f},{gk[1]:+.3f}) "
+                      f"误差 {np.linalg.norm(gk-tgt)*1000:5.2f} mm")
+        return
+
+    import mujoco.viewer as mjv
+
+    # 复位到第一帧
+    d.qpos[adr1], d.qpos[adr2] = Q[0]
+    mujoco.mj_forward(m, d)
+    viewer = mjv.launch_passive(m, d) if args.view else None
+    trail_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"trail{i}") for i in range(TRAIL_N)]
+    trail = deque(maxlen=TRAIL_N)
+
+    import time as _time
+
+    def smooth(k):
+        k = min(max(k, 0.0), 1.0)
+        return k * k * (3 - 2 * k)
 
     # ---------- 状态机 ----------
     STATE = "GOTO_HOME"
