@@ -31,6 +31,9 @@ def main():
     ap.add_argument("--stand-time", type=float, default=12.0, help="站起用时")
     ap.add_argument("--end-hold", type=float, default=3.0, help="站好后静立多久")
     ap.add_argument("--smooth-tau", type=float, default=0.12, help="指令低通时间常数 s")
+    ap.add_argument("--kp", type=float, default=25.0, help="位置执行器刚度")
+    ap.add_argument("--kv", type=float, default=3.0, help="位置执行器阻尼")
+    ap.add_argument("--damping", type=float, default=1.5, help="关节阻尼（抑制抖动）")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--gif", default="")
     args = ap.parse_args()
@@ -43,6 +46,12 @@ def main():
     for gi in range(m.ngeom):
         if m.geom_type[gi] == mujoco.mjtGeom.mjGEOM_PLANE:
             m.geom_solref[gi] = [0.002, 1.0]
+    # 抑制抖动：提高关节阻尼、软化执行器
+    m.dof_damping[:] = args.damping
+    for ai in range(m.nu):
+        m.actuator_gainprm[ai, 0] = args.kp
+        m.actuator_biasprm[ai, 1] = -args.kp
+        m.actuator_biasprm[ai, 2] = -args.kv
 
     d.qpos[0:3] = [0, 0, args.stand_z]
     d.qpos[3:7] = [1, 0, 0, 0]
