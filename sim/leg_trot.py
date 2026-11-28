@@ -24,6 +24,8 @@ MODEL = os.path.join(HERE, "..", "models", "generated_robot-mjcf_realModel", "ro
 R1, R2 = 0.2608, 0.2603
 LEGS = ["FL", "FR", "RL", "RR"]
 PHASE_OFFSET = {"FL": 0.0, "RR": 0.0, "FR": 0.5, "RL": 0.5}
+# 髋部在机身坐标系中的大致位置（用于姿态反馈）
+LEGPOS = {"FL": (0.15, -0.235), "FR": (-0.15, -0.235), "RL": (0.15, 0.235), "RR": (-0.15, 0.235)}
 
 
 def gait_rows(hz=300, v_base=0.2, step_height=0.08):
@@ -175,6 +177,11 @@ def main():
     ap.add_argument("--rotate-deg", type=float, default=270.0)
     ap.add_argument("--rotate-sign", type=int, default=-1)
     ap.add_argument("--pretuck-scale", type=float, default=1.15)
+    ap.add_argument("--config-dir", default="", help="放 home.txt / pretuck.txt 的目录")
+    ap.add_argument("--home-theta", type=float, nargs=2, default=None,
+                    help="直接指定 home 关节角（度），覆盖文件")
+    ap.add_argument("--pretuck-theta", type=float, nargs=2, default=None,
+                    help="直接指定收腿关节角（度），覆盖文件")
     ap.add_argument("--home-time", type=float, default=3.0)
     ap.add_argument("--pre-tuck-time", type=float, default=0.6)
     ap.add_argument("--forward-time", type=float, default=0.8)
@@ -184,6 +191,11 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--no-trot", action="store_true", help="四条腿同相（不是对角步态）")
     ap.add_argument("--free", action="store_true", help="去掉支撑架和固定基座，让四足自己走")
+    ap.add_argument("--target-z", type=float, default=0.315, help="期望机身高度")
+    ap.add_argument("--kz", type=float, default=1.5, help="高度反馈 P（关节角/米）")
+    ap.add_argument("--kdz", type=float, default=0.3, help="高度反馈 D")
+    ap.add_argument("--katt", type=float, default=0.0, help="姿态反馈（roll/pitch -> 关节角）")
+    ap.add_argument("--krate", type=float, default=0.25, help="角速度阻尼")
     ap.add_argument("--friction", type=float, default=1.0, help="地面摩擦系数")
     args = ap.parse_args()
 
@@ -240,9 +252,13 @@ def main():
         print(f"{L}: q1 {np.degrees(QQ[:,0]).min():+.1f}..{np.degrees(QQ[:,0]).max():+.1f}°  "
               f"q2 {np.degrees(QQ[:,1]).min():+.1f}..{np.degrees(QQ[:,1]).max():+.1f}°")
 
-    repo = os.path.dirname(HERE)
-    th_home = load_pose(os.path.join(repo, "config", "home.txt"), [-25.5, -162.6])
-    th_pre = load_pose(os.path.join(repo, "config", "pretuck.txt"), [-50.3, -188.3])
+    cfg_dir = args.config_dir or os.path.join(os.path.dirname(HERE), "config")
+    th_home = load_pose(os.path.join(cfg_dir, "home.txt"), [-25.5, -162.6])
+    th_pre = load_pose(os.path.join(cfg_dir, "pretuck.txt"), [-50.3, -188.3])
+    if args.home_theta:
+        th_home = np.array(args.home_theta, float)
+    if args.pretuck_theta:
+        th_pre = np.array(args.pretuck_theta, float)
     p_home = theta_to_foot(*th_home)
     p_pre = p_home + args.pretuck_scale * (theta_to_foot(*th_pre) - p_home)
 
@@ -252,6 +268,23 @@ def main():
         q_home[L] = leg.ik(p_home, np.zeros(2))
         q_pre[L] = leg.ik(p_pre, q_home[L])
         q_fwd[L] = Q[L][int(0.90 * len(rows)) % len(rows)]
+
+    # 站立位附近的足端雅可比（用于把"足端修正量"快速映射成关节修正量）
+    JINV = {}
+    for L, leg in legs.items():
+        q = q_home[L]
+        f0 = leg.foot(q[0], q[1])
+        Jm = np.zeros((2, 2))
+        for i in range(2):
+            dq = np.zeros(2); dq[i] = 1e-4
+            f1 = leg.foot(q[0] + dq[0], q[1] + dq[1])
+            if f0 is None or f1 is None:
+                Jm = np.eye(2); break
+            Jm[:, i] = (f1[1:3] - f0[1:3]) / 1e-4
+        try:
+            JINV[L] = np.linalg.inv(Jm)
+        except np.linalg.LinAlgError:
+            JINV[L] = np.eye(2)
 
     print(f"home 足端 ({p_home[0]:+.3f},{p_home[1]:+.3f})   收腿 ({p_pre[0]:+.3f},{p_pre[1]:+.3f})")
     print("相位：FL/RR = 0.0   FR/RL = 0.5（对角同步，另一对支撑相）")
@@ -344,12 +377,27 @@ def main():
             if el >= args.forward_time:
                 STATE = "TROT"; t_state = t; print("[状态] TROT")
         else:
+            # 机身稳定外环：高度 + 姿态 -> 每条腿的足端竖直修正 -> 关节修正
+            corr = {}
+            if args.free:
+                quat = d.qpos[3:7]
+                w, xq, yq, zq = quat
+                roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
+                pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
+                wz = d.qvel[2]
+                ez = args.target_z - d.qpos[2]
+                dz_all = args.kz * ez - args.kdz * wz
+                for L in LEGS:
+                    hx, hy = LEGPOS[L]
+                    dz = dz_all + args.katt * (roll * hy + pitch * hx) - args.krate * 0.0
+                    corr[L] = JINV[L] @ np.array([0.0, -dz])
             for L in LEGS:
                 off = 0.0 if args.no_trot else PHASE_OFFSET[L]
                 ph = (0.90 + el / period + off) % 1.0
                 idx = int(ph * len(rows)) % len(rows)
-                d.ctrl[act(L, "rear")] = Q[L][idx, 0]
-                d.ctrl[act(L, "front")] = Q[L][idx, 1]
+                dq = corr.get(L, np.zeros(2))
+                d.ctrl[act(L, "rear")] = Q[L][idx, 0] + dq[0]
+                d.ctrl[act(L, "front")] = Q[L][idx, 1] + dq[1]
 
         mujoco.mj_step(m, d)
         if renderer is not None and k % 20 == 0:
@@ -365,7 +413,11 @@ def main():
 
     if args.free:
         p1 = d.qpos[0:3]
+        w, xq, yq, zq = d.qpos[3:7]
+        roll = np.degrees(np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq)))
+        pitch = np.degrees(np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1)))
         print(f"机身位移：dx={p1[0]-p0[0]:+.3f} m  dy={p1[1]-p0[1]:+.3f} m  dz={p1[2]-p0[2]:+.3f} m")
+        print(f"结束姿态：roll={roll:+.1f}°  pitch={pitch:+.1f}°  高度={p1[2]:.3f} m")
 
     if frames:
         from PIL import Image
