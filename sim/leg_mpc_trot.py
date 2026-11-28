@@ -37,11 +37,13 @@ def main():
     ap.add_argument("--v-cmd", type=float, default=0.20,
                     help="期望前进速度 m/s（实测 0.05~0.33 m/s 都能走）")
     ap.add_argument("--gait", default="trot", choices=["walk", "trot"])
-    ap.add_argument("--cycle", type=float, default=None, help="步态周期 s（默认 walk 1.2 / trot 0.5）")
+    ap.add_argument("--cycle", type=float, default=None,
+                    help="步态周期 s（默认 walk 1.2 / trot 0.6；0.5 时摆动只有 75ms，看起来卡顿）")
     ap.add_argument("--duty", type=float, default=None,
                     help="支撑相占比（默认 walk 0.75 / trot 0.85：0.85 时腾空 5%%、roll 3°，"
                          "0.75 时腾空 10%%、roll 9°）")
-    ap.add_argument("--lift", type=float, default=0.06, help="抬腿高度 m")
+    ap.add_argument("--lift", type=float, default=0.03,
+                    help="抬腿高度 m（越小越不像弹跳）")
     ap.add_argument("--t-hold", type=float, default=0.8,
                     help="起步前先原地静止这么久（四脚着地，速度 0）")
     ap.add_argument("--getup", type=int, default=1, help="从趴卧开始（0=直接站立起步）")
@@ -52,8 +54,12 @@ def main():
     ap.add_argument("--force-gain-static", type=float, default=0.92,
                     help="腿不动时的力增益（站立标定值）；腿一动阻尼吃掉力矩，"
                          "需要升到 --force-gain")
-    ap.add_argument("--sway", type=float, default=0.05,
-                    help="抬腿时绕 y 轴的侧倾角 rad（把质心移进支撑三角形，否则裕度为 0）")
+    ap.add_argument("--sway", type=float, default=0.0,
+                    help="固定侧倾角 rad（旧做法；0=按抬腿腿自动算重心偏移）")
+    ap.add_argument("--sway-gain", type=float, default=0.20,
+                    help="抬腿时质心朝对侧挪多少（乘以该腿的足端坐标）")
+    ap.add_argument("--sway-tau", type=float, default=0.25,
+                    help="sway 目标低通时间常数 s（换腿时抹平参考跳变）")
     ap.add_argument("--k-raibert", type=float, default=0.08)
     ap.add_argument("--raibert-cmd", type=float, default=0.0,
                     help="落脚点前馈用 v_cmd 的比例 (0=用实测 v，1=用 v_cmd)")
@@ -233,7 +239,7 @@ def main():
         duty = 0.75 if args.duty is None else args.duty
     else:
         PHASE0 = PHASE_TROT
-        T = 0.5 if args.cycle is None else args.cycle
+        T = 0.6 if args.cycle is None else args.cycle
         duty = 0.85 if args.duty is None else args.duty
     T_st = duty * T
     T_sw = (1.0 - duty) * T
@@ -279,7 +285,8 @@ def main():
 
     swing_dbg = {}
     prev_stance = {L: stance_of(L, 0.0) for L in LEGS}
-    v_trim, z_trim = 0.0, 0.0              # 慢积分：补 MPC 没有积分造成的稳态误差
+    v_trim, z_trim = 0.0, 0.0
+    sway_tilt, sway_dy = 0.0, 0.0              # 慢积分：补 MPC 没有积分造成的稳态误差
     t_contact = {L: -1.0 for L in LEGS}     # 真正踩到地的时刻
     last_contact = {L: False for L in LEGS}
     p0 = {L: None for L in LEGS}          # 离地点
@@ -355,13 +362,26 @@ def main():
             x0 = np.array([d.qpos[1], d.qpos[2], roll, pitch,
                            d.qvel[1], d.qvel[2], d.qvel[3], d.qvel[4]])
             xref = np.zeros((args.horizon + 1, 8))
+            # 重心偏移：抬哪条腿，就把质心朝"对侧"挪开
+            # 矩形站姿下抬一条腿，质心正好压在剩下的支撑三角形对角线上
+            # （第 2 轮算过裕度 0.3mm），必须用参考把质心挪进三角形才有裕度。
+            #   x 方向 -> 绕 y 轴倾（pitch 状态）；y 方向 -> 直接挪参考位置
+            # 换腿瞬间目标会跳，先用一阶低通把 sway 目标抹平
+            tilt_t, dy_t = 0.0, 0.0
+            for i, L in enumerate(LEGS):
+                if not stance_of(L, t_gait):
+                    rx, ry = float(mpc.r[i][0]), float(mpc.r[i][1])
+                    tilt_t = -args.sway_gain * rx / max(z_eff, 1e-3)
+                    dy_t = -args.sway_gain * ry
+                    if args.sway > 0:
+                        tilt_t = -args.sway if L in ("FL", "RL") else args.sway
+            alpha = min(1.0, dt / max(args.sway_tau, 1e-3))
+            sway_tilt += alpha * (tilt_t - sway_tilt)
+            sway_dy += alpha * (dy_t - sway_dy)
             for k in range(args.horizon + 1):
                 tk = t_gait + k / args.mpc_hz
-                tilt = 0.0
-                for L in LEGS:
-                    if not stance_of(L, tk):
-                        tilt = -args.sway if L in ("FL", "RL") else args.sway
-                xref[k] = [d.qpos[1] + v_eff * (k + 1) / args.mpc_hz,
+                tilt, dy = sway_tilt, sway_dy
+                xref[k] = [d.qpos[1] + v_eff * (k + 1) / args.mpc_hz + dy,
                            z_eff, 0.0, tilt, v_eff, 0.0, 0.0, 0.0]
             t0 = time.perf_counter()
             u, info = mpc.solve(x0, x_ref=xref, sched=sched)
