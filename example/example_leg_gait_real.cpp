@@ -100,6 +100,7 @@ int main(int argc, char** argv) {
     bool lock_off = false;
     bool only_pretuck = false;
     bool assume_home = true;
+    double pretuck_scale = 1.0;   // 收腿幅度倍数（相对 home->pretuck 的差值）
     bool off_from_cli = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--forward-time")) { if (auto v = next()) forward_time = std::atof(v); }
         else if (!std::strcmp(a, "--only-pretuck")) { only_pretuck = true; }
         else if (!std::strcmp(a, "--no-assume-home")) { assume_home = false; }
+        else if (!std::strcmp(a, "--pretuck-scale")) { if (auto v = next()) pretuck_scale = std::atof(v); }
         else if (!std::strcmp(a, "--rotate-deg")) { if (auto v = next()) rotate_deg = std::atof(v); }
         else if (!std::strcmp(a, "--smooth")) { if (auto v = next()) smooth_tau = std::atof(v); }
         else if (!std::strcmp(a, "--step-height")) { if (auto v = next()) step_height = std::atof(v); }
@@ -170,6 +172,7 @@ int main(int argc, char** argv) {
     if (!ikAt(0.0, tuck_z, &tuck1, &tuck2)) { std::printf("收腿逆解失败\n"); return 2; }
     if (!ikAt(0.0, land_z, &land1, &land2)) { std::printf("落地逆解失败\n"); return 2; }
     double pre1, pre2;
+    bool pretuck_from_file = false;
     {
         // 优先用「实测保存的收腿姿态」~/.leg_gait_pretuck.txt（θ1 θ2 单位：度）
         bool loaded = false;
@@ -183,6 +186,7 @@ int main(int argc, char** argv) {
             }
             std::fclose(f);
         }
+        pretuck_from_file = loaded;
         if (!loaded && !ikAt(0.0, pre_tuck_z, &pre1, &pre2)) {
             std::printf("小幅收腿逆解失败\n");
             return 2;
@@ -345,6 +349,12 @@ int main(int argc, char** argv) {
         }
         th_start1 = th_actual1;
         th_start2 = th_actual2;
+    }
+    if (pretuck_from_file && pretuck_scale != 1.0) {
+        pre1 = th_start1 + pretuck_scale * (pre1 - th_start1);
+        pre2 = th_start2 + pretuck_scale * (pre2 - th_start2);
+        std::printf("  收腿幅度 x%.2f -> θ1=%+.1f° θ2=%+.1f°\n",
+                    pretuck_scale, pre1 * 180 / M_PI, pre2 * 180 / M_PI);
     }
     std::printf("\n");
 
