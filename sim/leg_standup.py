@@ -84,11 +84,14 @@ def main():
         d.qpos[legs[L].adr[0]] = q_stand[L][0]
         d.qpos[legs[L].adr[1]] = q_stand[L][1]
     mujoco.mj_forward(m, d)
+    wx, wy = float(d.qpos[0]), float(d.qpos[1])
     for _ in range(800):
         for L in LEGS:
             d.ctrl[act(L, "rear")] = q_stand[L][0]
             d.ctrl[act(L, "front")] = q_stand[L][1]
         mujoco.mj_step(m, d)
+        d.qpos[0], d.qpos[1] = wx, wy       # 静置阶段也锁住水平位置
+        d.qvel[0] = d.qvel[1] = 0.0
 
     x0, y0 = float(d.qpos[0]), float(d.qpos[1])
 
