@@ -28,8 +28,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--z-target", type=float, default=0.28)
     ap.add_argument("--v-cmd", type=float, default=0.05)
-    ap.add_argument("--cycle", type=float, default=1.2, help="步态周期 s")
-    ap.add_argument("--duty", type=float, default=0.6)
+    ap.add_argument("--cycle", type=float, default=2.5, help="步态周期 s")
+    ap.add_argument("--duty", type=float, default=0.65)
     ap.add_argument("--lift", type=float, default=0.05)
     ap.add_argument("--k-raibert", type=float, default=0.12)
     ap.add_argument("--kp-swing", type=float, default=60.0)
@@ -141,11 +141,17 @@ def main():
             A[3, 2 * j + 1] = -r[0]
         b = np.array([Fy, Fz, Mx, My])
         f = np.linalg.lstsq(A, b, rcond=None)[0]
-        for _ in range(4):
+        for _ in range(6):
             for j in range(len(idx)):
                 fz = max(args.fz_min, min(args.fz_max, f[2 * j + 1]))
                 fy = max(-args.mu * fz, min(args.mu * fz, f[2 * j]))
                 f[2 * j], f[2 * j + 1] = fy, fz
+            # 归一化总 Fz：总量必须满足竖直需求
+            tot = sum(max(f[2 * j + 1], args.fz_min) for j in range(len(idx)))
+            if tot > 1e-6:
+                scale = Fz / tot
+                for j in range(len(idx)):
+                    f[2 * j + 1] = min(max(f[2 * j + 1] * scale, args.fz_min), args.fz_max)
         return {LEGS[i]: f[2 * j:2 * j + 2] for j, i in enumerate(idx)}
 
     def swing_target(L, tu, p0, p1):
@@ -155,6 +161,7 @@ def main():
         return p
 
     anchors, liftoffs = {}, {}
+    stance_start = {}
     prev_foot = {L: d.site_xpos[legs[L].site].copy() for L in LEGS}
     dt = float(m.opt.timestep)
     t = 0.0
@@ -181,8 +188,10 @@ def main():
             ph = (t / args.cycle + PHASE[L]) % 1.0
             if ph < args.duty:
                 stance.add(L)
-                anchors.pop(L, None) if False else None
+                if L not in stance_start:
+                    stance_start[L] = t
             else:
+                stance_start.pop(L, None)
                 tu = (ph - args.duty) / (1.0 - args.duty)
                 if L not in liftoffs:
                     liftoffs[L] = prev_foot[L].copy()
@@ -204,7 +213,10 @@ def main():
         for L in LEGS:
             if L in F:
                 J = foot_jac(L)
-                tau = -(J.T @ F[L])
+                # 落地缓冲：支撑前 60 ms 内力量从 0.3 渐增到 1.0
+                age = t - stance_start.get(L, t)
+                blend = min(1.0, 0.3 + 0.7 * age / 0.06)
+                tau = -(J.T @ (F[L] * blend))
                 d.ctrl[act(L, "rear")] = float(np.clip(tau[0], -70, 70))
                 d.ctrl[act(L, "front")] = float(np.clip(tau[1], -70, 70))
             else:
@@ -215,7 +227,9 @@ def main():
                     jid = jidx(L, kk)
                     qq = d.qpos[m.jnt_qposadr[jid]]
                     dq = d.qvel[m.jnt_dofadr[jid]]
-                    d.ctrl[act(L, kk)] = float(np.clip(args.kp_swing * (ref - qq) - args.kd_swing * dq, -70, 70))
+                    # 摆动末段（快落地）降低刚度，减小冲击
+                    kp_eff = args.kp_swing * (0.35 + 0.65 * min(1.0, (1.0 - tu) / 0.25 + 0.35))
+                    d.ctrl[act(L, kk)] = float(np.clip(kp_eff * (ref - qq) - args.kd_swing * dq, -70, 70))
 
         mujoco.mj_step(m, d)
         for L in LEGS:
