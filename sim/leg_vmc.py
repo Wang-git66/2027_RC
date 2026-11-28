@@ -37,6 +37,10 @@ def main():
     ap.add_argument("--fz-max", type=float, default=120.0)
     ap.add_argument("--mu", type=float, default=0.6)
     ap.add_argument("--duration", type=float, default=8.0)
+    ap.add_argument("--push-force", type=float, default=0.0, help="阶跃扰动力 N（沿 +y）")
+    ap.add_argument("--push-torque", type=float, default=0.0, help="阶跃扰动力矩 N·m（绕 x，roll）")
+    ap.add_argument("--push-start", type=float, default=3.0, help="扰动开始时刻 s")
+    ap.add_argument("--push-time", type=float, default=0.2, help="扰动持续时间 s")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--gif", default="")
     args = ap.parse_args()
@@ -177,11 +181,20 @@ def main():
     dt = float(m.opt.timestep)
     t = 0.0
     k = 0
-    z_hist, tau_hist = [], []
+    z_hist, tau_hist, y_hist, rp_hist = [], [], [], []
     while t < args.duration:
         w, xq, yq, zq = d.qpos[3:7]
         roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
         pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
+
+        # ---- 阶跃扰动 ----
+        pushing = args.push_start <= t < args.push_start + args.push_time
+        d.xfrc_applied[:] = 0.0
+        if pushing:
+            if args.push_force:
+                d.xfrc_applied[base_bid, 1] = args.push_force
+            if args.push_torque:
+                d.xfrc_applied[base_bid, 3] = args.push_torque
 
         e_z = args.z_target - d.qpos[2]
         Fz_d = mt * (args.kp_z * e_z - args.kd_z * d.qvel[2]) + mt * 9.81
@@ -199,6 +212,8 @@ def main():
 
         mujoco.mj_step(m, d)
         z_hist.append(float(d.qpos[2]))
+        y_hist.append(float(d.qpos[1]))
+        rp_hist.append((float(roll), float(pitch)))
         t += dt
         if renderer is not None and k % 20 == 0:
             renderer.update_scene(d, camera=cam)
@@ -216,6 +231,20 @@ def main():
     T = np.array(tau_hist)
     print(f"\n机身高度 {z.min():.3f}~{z.max():.3f}（末段波动 {z[-500:].std()*1000:.1f} mm）")
     print(f"力矩峰值 {np.abs(T).max():.1f} N·m   平均 {np.abs(T).mean():.1f} N·m")
+    if args.push_force or args.push_torque:
+        y = np.array(y_hist)
+        rp = np.array(rp_hist)
+        i0 = int(args.push_start / dt)
+        i1 = int((args.push_start + args.push_time) / dt)
+        y_max = np.abs(y - y[0]).max()
+        ang_max = np.degrees(np.abs(rp[:, 0] - rp[0, 0]).max())
+        # 恢复时间：回到扰动前 5% 范围内
+        y_pre = y[max(i0 - 200, 0):i0].mean()
+        band = max(0.005, 0.05 * y_max)
+        idx = np.where(np.abs(y[i1:] - y_pre) > band)[0]
+        settle = (idx[-1] * dt) if len(idx) else 0.0
+        print(f"扰动：{args.push_force:+g} N / {args.push_torque:+g} N·m，持续 {args.push_time}s")
+        print(f"  最大侧移 {y_max*1000:.1f} mm   最大 roll {ang_max:.1f}°   恢复时间 {settle:.2f} s")
     if frames:
         from PIL import Image
         imgs = [Image.fromarray(f) for f in frames]
