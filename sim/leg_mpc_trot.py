@@ -45,6 +45,13 @@ def main():
     ap.add_argument("--kp-swing", type=float, default=80.0)
     ap.add_argument("--kd-swing", type=float, default=4.0)
     ap.add_argument("--land-ramp", type=float, default=0.04, help="落地力渐变时间 s")
+    ap.add_argument("--contact-override", type=int, default=3,
+                    help="用实测接触状态覆盖 horizon 前几步（0=关闭）")
+    ap.add_argument("--contact-tol", type=float, default=0.010,
+                    help="接触门宽度 m：足端高度在这个范围内时支撑力按比例过渡（0=不用）")
+    
+    ap.add_argument("--push-down", type=float, default=0.002,
+                    help="落点下压量：保证脚踩实，而不是悬空到相位末")
     ap.add_argument("--mpc-hz", type=float, default=50.0)
     ap.add_argument("--horizon", type=int, default=15)
     ap.add_argument("--mu", type=float, default=0.8)
@@ -182,6 +189,18 @@ def main():
     print(f"MPC: N={args.horizon} dt={1000/args.mpc_hz:.0f}ms  视野 "
           f"{args.horizon/args.mpc_hz:.2f}s  z_ref={z_ref:.4f}")
 
+    floor_ids = [gi for gi in range(m.ngeom)
+                 if m.geom_type[gi] == mujoco.mjtGeom.mjGEOM_PLANE]
+
+    def ground_fz():
+        tot, f6 = 0.0, np.zeros(6)
+        for ci in range(d.ncon):
+            c = d.contact[ci]
+            if c.geom1 in floor_ids or c.geom2 in floor_ids:
+                mujoco.mj_contactForce(m, d, ci, f6)
+                tot += f6[0]
+        return tot
+
     decim = max(1, int(round(1.0 / (args.mpc_hz * dt))))
     viewer = None
     renderer = cam = None
@@ -200,6 +219,8 @@ def main():
 
     swing_dbg = {}
     prev_stance = {L: stance_of(L, 0.0) for L in LEGS}
+    t_contact = {L: -1.0 for L in LEGS}     # 真正踩到地的时刻
+    last_contact = {L: False for L in LEGS}
     p0 = {L: None for L in LEGS}          # 离地点
     p1 = {L: None for L in LEGS}          # 落地点
     t_td = {L: -1.0 for L in LEGS}        # 落地后经过的时间
@@ -225,6 +246,13 @@ def main():
                 tk = t + k / args.mpc_hz
                 for i, L in enumerate(LEGS):
                     sched[k, i] = stance_of(L, tk)
+            # 前几步用实测接触状态覆盖：腾空时绝不能假设脚下有支撑，
+            # 否则 MPC 会一直"推空气"，把机身弹起来（实测腾空段地面反力=0）
+            for k in range(min(args.contact_override, args.horizon)):
+                for i, L in enumerate(LEGS):
+                    zf = float(d.site_xpos[legs[L].site][2])
+                    sched[k, i] = bool(zf <= z_ground + args.contact_tol
+                                       and stance_of(L, t))
             x0 = np.array([d.qpos[1], d.qpos[2], roll, pitch,
                            d.qvel[1], d.qvel[2], d.qvel[3], d.qvel[4]])
             xref = np.zeros((args.horizon + 1, 8))
@@ -268,29 +296,52 @@ def main():
         # ---------- 出力 ----------
         for i, L in enumerate(LEGS):
             st = stance_of(L, t)
-            if st:
-                blend = 1.0
-                if 0.0 <= t_td[L] < args.land_ramp:
-                    blend = t_td[L] / args.land_ramp
+            zf = float(d.site_xpos[legs[L].site][2])
+            gate = float(np.clip((z_ground + args.contact_tol - zf)
+                                 / max(args.contact_tol, 1e-6), 0.0, 1.0))
+            contact = gate > 0.0
+
+            # 真实落地时刻 = 进入支撑相后第一次判定为接触（不是相位切换时刻）
+            if st and contact and not last_contact[L]:
+                t_contact[L] = t
+            if not st:
+                t_contact[L] = -1.0
+            last_contact[L] = bool(st and contact)
+
+            if st and contact:
+                age = (t - t_contact[L]) if t_contact[L] >= 0 else 0.0
+                blend = 1.0 if args.land_ramp <= 0 else min(1.0, age / args.land_ramp)
+                blend *= gate
                 ff = f_new[i] * blend
                 J = foot_jac(L)
                 tau = J.T @ ff
                 for j, k in enumerate(("rear", "front")):
                     val = -tau[j] * args.force_gain
                     d.ctrl[act(L, k)] = float(np.clip(val, -args.tau_max, args.tau_max))
+                swing_dbg.pop(L, None)
             else:
-                if p0[L] is None:      # 启动瞬间就处在摆动相：在这里补记离地点
+                if (not st) and p0[L] is None:   # 启动瞬间就处在摆动相
                     p0[L] = d.site_xpos[legs[L].site].copy()
                     v = float(d.qvel[1])
                     hp = hip_now(L)
                     p1[L] = np.array([hp[0], hp[1] + v * T_st * 0.5
                                       + args.k_raibert * (v - args.v_cmd), z_ground])
-                u_ph = (phase_of(L, t) - duty) / (1.0 - duty)
-                u_ph = min(max(u_ph, 0.0), 1.0)
-                s = 10 * u_ph ** 3 - 15 * u_ph ** 4 + 6 * u_ph ** 5
-                a, b = p0[L], p1[L]
-                p = a + (b - a) * s
-                p[2] = (1 - s) * a[2] + s * z_ground + args.lift * np.sin(np.pi * u_ph) ** 2
+                if st:
+                    # 相位已进支撑相但脚还在空中：压向落点，绝不施力
+                    p = (np.array(p1[L]) if p1[L] is not None
+                         else d.site_xpos[legs[L].site].copy())
+                    p[2] = z_ground - args.push_down
+                    u_ph = 1.0
+                else:
+                    u_ph = (phase_of(L, t) - duty) / (1.0 - duty)
+                    u_ph = min(max(u_ph, 0.0), 1.0)
+                    s5 = 10 * u_ph ** 3 - 15 * u_ph ** 4 + 6 * u_ph ** 5
+                    a, b = p0[L], p1[L]
+                    p = a + (b - a) * s5
+                    # 落点比地面低一点：抵消 PD 跟踪误差，保证"到相末就已经踩实"，
+                    # 否则会有一段时间是在推空气（机身跟着往下沉）
+                    p[2] = (1 - s5) * a[2] + s5 * z_ground \
+                        + args.lift * np.sin(np.pi * u_ph) ** 2
                 swing_dbg[L] = (float(p[1]), float(p[2]), float(u_ph))
                 hip = legs[L].hip
                 qref = legs[L].ik(np.array([p[1] - hip[1], p[2] - hip[2]]),
@@ -334,7 +385,8 @@ def main():
         if step % int(round(0.5 / dt)) == 0:
             print(f"  t={t:5.2f}s y={d.qpos[1]:+.3f} z={d.qpos[2]:.3f} "
                   f"v={d.qvel[1]:+.2f} roll={np.degrees(roll):+5.1f}° "
-                  f"pitch={np.degrees(pitch):+5.1f}° ΣFz={f_new[:,1].sum():5.1f}")
+                  f"pitch={np.degrees(pitch):+5.1f}° "
+                  f"ΣFz={f_new[:,1].sum():5.1f}/实测{ground_fz():5.1f}")
 
     z = np.array(z_h); y = np.array(y_h); rp = np.array(rp_h)
     n_tail = min(len(z), int(2.0 / dt))
