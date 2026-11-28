@@ -46,6 +46,10 @@ class QP:
         viol = float(np.max(self.A @ self.u_feas - self.b)) if self.m else -np.inf
         if viol > 1e-9:
             raise ValueError(f"u_feas 不可行，最大违反 {viol:.3e}")
+        # 起点正好压在约束上时（例如 fz 被夹到 fz_min），必须把这些约束放进
+        # 初始工作集，否则 ratio test 每步 alpha=0，迭代空转不前进。
+        self._active0 = (np.flatnonzero(self.A @ self.u_feas - self.b > -1e-10).tolist()
+                         if self.m else [])
 
     def _kkt(self, W, g):
         """积极集 W 上的等式约束子问题：min 0.5uᵀHu+gᵀu  s.t. A_W u = b_W"""
@@ -68,7 +72,7 @@ class QP:
         g = np.asarray(g, float)
         A, b = self.A, self.b
         x = self.u_feas.copy()
-        W = []
+        W = list(self._active0)
         if self.m == 0:
             return -self._Hinv @ g, {"iters": 0, "active": 0, "viol": 0.0}
 

@@ -322,7 +322,9 @@ def main():
             print(f"  !! 翻倒 t={t:.2f}s z={d.qpos[2]:.3f} roll={np.degrees(roll):.0f}°")
             break
         if args.verbose and step % 25 == 0:
-            print(f"  t={t:5.2f} v={d.qvel[1]:+.2f} " +
+            print(f"  t={t:5.2f} v={d.qvel[1]:+.2f} vz={d.qvel[2]:+.2f} "
+                  f"roll={np.degrees(roll):+5.1f} pitch={np.degrees(pitch):+5.1f} "
+                  f"it={iters[-1] if iters else 0} " +
                   " ".join(f"{L}:{'S' if stance_of(L,t) else 'w'}"
                            f"({d.site_xpos[legs[L].site][1]:+.2f},"
                            f"{d.site_xpos[legs[L].site][2]:.3f})" for L in LEGS) +

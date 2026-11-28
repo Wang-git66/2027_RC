@@ -269,7 +269,17 @@ class SRBMPC:
         cols = np.asarray(cols, int)
         nom = np.concatenate([self._nominal(st) if st else np.zeros(0)
                               for st in per_step]) if per_step else np.zeros(0)
-        return cols, nom, per_step
+        # 严格可行的起点：均分（三足时 26.5 N，远离上下界），只用来启动 QP
+        feas = np.zeros(len(cols))
+        k = 0
+        for st in per_step:
+            if st:
+                ns = len(st)
+                for _ in st:
+                    feas[k + 1] = self.mass * self.g / ns
+                    k += 2
+        feas = np.clip(feas, self.fz_min + 1e-3, self.fz_max - 1e-3)
+        return cols, nom, feas, per_step
 
     def _constraints(self, per_step):
         nvar = sum(2 * len(s) for s in per_step)
@@ -299,7 +309,7 @@ class SRBMPC:
             sched = np.ones((N, nf), bool)
         sched = np.asarray(sched, bool).reshape(N, nf)
         key = sched.tobytes()
-        cols, nom, per_step = self._index(sched)
+        cols, nom, feas, per_step = self._index(sched)
 
         # 参考轨迹
         if x_ref is None:
@@ -317,7 +327,7 @@ class SRBMPC:
             if len(self._cache) > 256:
                 self._cache.clear()
             Av, bv = self._constraints(per_step)
-            qp = QP(b["H"][np.ix_(cols, cols)], Av, bv, nom, tol=1e-9, max_iter=40)
+            qp = QP(b["H"][np.ix_(cols, cols)], Av, bv, feas, tol=1e-9, max_iter=40)
             self._cache[key] = (qp, Av, bv)
         uv, info = qp.solve(gv)
 
