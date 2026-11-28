@@ -22,6 +22,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from leg_trot import LEGS, build, LegIK  # noqa: E402
+from qp_alloc import solve as qp_alloc  # noqa: E402
 
 
 def main():
@@ -36,6 +37,7 @@ def main():
     ap.add_argument("--fz-min", type=float, default=5.0)
     ap.add_argument("--fz-max", type=float, default=120.0)
     ap.add_argument("--mu", type=float, default=0.6)
+    ap.add_argument("--alloc", default="prop", choices=["prop", "qp"], help="力分配方式")
     ap.add_argument("--duration", type=float, default=8.0)
     ap.add_argument("--push-force", type=float, default=0.0, help="阶跃扰动力 N（沿 +y）")
     ap.add_argument("--push-torque", type=float, default=0.0, help="阶跃扰动力矩 N·m（绕 x，roll）")
@@ -134,34 +136,27 @@ def main():
         return J
 
     def allocate(Fy, Fz, Mx, My):
-        """把 (F_y, F_z, M_x, M_y) 分到四只脚，带摩擦锥与 Fz>=0"""
-        A = []
-        b = [Fy, Fz, Mx, My]
-        for L in LEGS:
-            r = d.site_xpos[legs[L].site] - d.qpos[0:3]
-            # 本模型腿只能出 (y,z) 方向力，x 力无法产生
-            A.append([1.0, 0.0, 0.0, 0.0])       # Fy
-            A.append([0.0, 1.0, 0.0, 0.0])       # Fz
-            # M_x = r_y*F_z - r_z*F_y ;  M_y = r_z*F_x - r_x*F_z
-        # 直接构造 A(4 x 8)：每腿 [Fy, Fz]
+        rel = np.array([d.site_xpos[legs[L].site] - d.qpos[0:3] for L in LEGS])
+        if args.alloc == "qp":
+            F = qp_alloc(rel, [Fy, Fz, Mx, My], mu=args.mu,
+                         fz_min=args.fz_min, fz_max=args.fz_max,
+                         fz_total_min=0.9 * mt * 9.81, iters=200)
+            return F
+        # 比例分配（默认，抗扰更好）
         A = np.zeros((4, 8))
-        for i, L in enumerate(LEGS):
-            r = d.site_xpos[legs[L].site] - d.qpos[0:3]
-            A[0, 2 * i] = 1.0                          # sum Fy
-            A[1, 2 * i + 1] = 1.0                      # sum Fz
-            A[2, 2 * i] = -r[2]                        # Mx = r_y F_z - r_z F_y
-            A[2, 2 * i + 1] = r[1]
-            A[3, 2 * i + 1] = -r[0]                    # My = -r_x F_z
+        for i in range(4):
+            rx, ry, rz = rel[i]
+            A[0, 2 * i] = 1.0
+            A[1, 2 * i + 1] = 1.0
+            A[2, 2 * i] = -rz
+            A[2, 2 * i + 1] = ry
+            A[3, 2 * i + 1] = -rx
         b = np.array([Fy, Fz, Mx, My])
-
-        # 简单 QP：解析最小二乘 + 逐腿投影（够用且快）
-        W = np.ones(8) * 0.5
         f = np.linalg.lstsq(A, b, rcond=None)[0]
         for _ in range(3):
             for i in range(4):
-                fy, fz = f[2 * i], f[2 * i + 1]
-                fz = max(args.fz_min, min(args.fz_max, fz))
-                fy = max(-args.mu * fz, min(args.mu * fz, fy))
+                fz = max(args.fz_min, min(args.fz_max, f[2 * i + 1]))
+                fy = max(-args.mu * fz, min(args.mu * fz, f[2 * i]))
                 f[2 * i], f[2 * i + 1] = fy, fz
         return f.reshape(4, 2)
 

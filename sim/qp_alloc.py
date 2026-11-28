@@ -29,18 +29,16 @@ def project_cone(f, mu, fz_min):
     return g.reshape(-1)
 
 
-def project_sum_fz(f, fz_sum, fz_min, fz_max):
-    """在保持摩擦锥的前提下，把 Σfz 调整到 fz_sum（简单按比例 + 再投影）"""
-    if fz_sum <= 0:
+def enforce_fz_floor(f, fz_total_min, fz_min, fz_max):
+    """只保证 Σfz ≥ 下限（不等式），不够就补，多了不管"""
+    if fz_total_min <= 0:
         return f
     f = f.copy().reshape(-1, 2)
-    for _ in range(6):
+    for _ in range(4):
         tot = f[:, 1].sum()
-        if abs(tot - fz_sum) < 1e-6:
+        if tot >= fz_total_min - 1e-6:
             break
-        f[:, 1] = np.clip(f[:, 1] + (fz_sum - tot) / len(f), fz_min, fz_max)
-        lim = 0.5 * f[:, 1]
-        f[:, 0] = np.clip(f[:, 0], -lim * 2, lim * 2)
+        f[:, 1] = np.clip(f[:, 1] + (fz_total_min - tot) / len(f), fz_min, fz_max)
     return f.reshape(-1)
 
 
@@ -59,7 +57,7 @@ def build_A(rel, mu):
 
 
 def solve(rel, b, mu=0.5, fz_min=3.0, fz_max=150.0,
-          fz_sum=None, w_reg=1e-3, iters=400, lr=None):
+          fz_total_min=None, w_reg=1e-3, iters=400, lr=None):
     """返回每腿力 (n,2) 即 [fy, fz]"""
     n = len(rel)
     A = build_A(rel, mu)
@@ -71,12 +69,12 @@ def solve(rel, b, mu=0.5, fz_min=3.0, fz_max=150.0,
     step = lr if lr is not None else 1.0 / L
 
     f = np.zeros(2 * n)
-    f[1::2] = max(fz_min, (fz_sum if fz_sum else b[1]) / max(n, 1))
+    f[1::2] = max(fz_min, (fz_total_min if fz_total_min else b[1]) / max(n, 1))
     for _ in range(iters):
         f = f - step * (H @ f + g)
         f = project_cone(f, mu, fz_min)
-        if fz_sum is not None:
-            f = project_sum_fz(f, fz_sum, fz_min, fz_max)
+        if fz_total_min is not None:
+            f = enforce_fz_floor(f, fz_total_min, fz_min, fz_max)
         f = project_cone(f, mu, fz_min)
         f[1::2] = np.clip(f[1::2], fz_min, fz_max)
     return f.reshape(-1, 2)
@@ -96,7 +94,7 @@ if __name__ == "__main__":
         ("pitch 力矩", [0.0, Fz, 0.0, 5.0]),
     ]
     for name, b in tests:
-        F = solve(rel, b, fz_sum=Fz)
+        F = solve(rel, b, fz_total_min=Fz)
         A = build_A(rel, 0.5)
         got = A @ F.reshape(-1)
         err = np.linalg.norm(got - np.array(b))
