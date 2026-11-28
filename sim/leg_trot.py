@@ -223,6 +223,9 @@ def main():
     path = build(args.base_z, args.stand, free=args.free, friction=args.friction)
     m = mujoco.MjModel.from_xml_path(path)
     d = mujoco.MjData(m)
+    base_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+    if base_bid < 0:
+        base_bid = 1
     if args.free:
         # 地面接触调硬一点，减少"陷进地面"的视觉穿透
         for gi in range(m.ngeom):
@@ -424,6 +427,7 @@ def main():
         mujoco.mj_step(m, d)
     d.xfrc_applied[:] = 0.0
     stats = {"min_foot": 9.9, "min_base": 9.9}
+    prev_z = d.qpos[2]
     print(f"起始足端高度: " + "  ".join(
         f"{L} {d.site_xpos[legs[L].site][2]:+.3f}" for L in LEGS if legs[L].site is not None))
     start_pos = d.qpos[0:3].copy()
@@ -452,6 +456,12 @@ def main():
                 break
 
         if STATE == "START":
+            if args.free:
+                # 软支撑：用虚拟弹簧托住机身，避免起步时被硬拽/弹起
+                m_tot = sum(m.body_mass)
+                fz = m_tot * (200.0 * (args.target_z - d.qpos[2]) - 20.0 * d.qvel[2])
+                d.xfrc_applied[:] = 0.0
+                d.xfrc_applied[base_bid, 2] = fz
             if t <= t3:
                 for L, keys in NK:
                     qq = cr(keys, t)
@@ -463,11 +473,15 @@ def main():
                 print("[状态] TROT（开始对角步态）")
         else:
             el = t - t_state
+            if args.free:
+                m_tot = sum(m.body_mass)
+                fz = m_tot * (200.0 * (args.target_z - d.qpos[2]) - 20.0 * d.qvel[2])
+                d.xfrc_applied[:] = 0.0
+                d.xfrc_applied[base_bid, 2] = fz
             if args.hold_body and args.free:
                 # 机身按步态速度沿 +y 匀速前进：支撑脚相对地面静止
                 d.qpos[0] = start_pos[0]
                 d.qpos[1] = start_pos[1] + args.v_base * args.hold_body_factor * (t - t3)
-                d.qpos[2] = args.target_z
                 d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]     # 机身姿态锁定（不翻滚）
                 d.qvel[:] = 0.0
                 mujoco.mj_forward(m, d)
@@ -530,7 +544,8 @@ def main():
                 break
         k += 1
 
-    print(f"过程最低：足端 {stats['min_foot']:+.3f} m  机身 {stats['min_base']:.3f} m")
+    print(f"过程最低：足端 {stats['min_foot']:+.3f} m  机身 {stats['min_base']:.3f} m"
+          f"  单步最大高度跳变 {stats.get('jump',0)*1000:.1f} mm")
     if any(k.startswith("slip_") for k in stats):
         sl = {L: stats.get("slip_" + L, 0.0) * 1000 for L in LEGS}
         print("支撑相足端最大滑移：" + "  ".join(f"{L} {sl[L]:.0f} mm" for L in LEGS))
