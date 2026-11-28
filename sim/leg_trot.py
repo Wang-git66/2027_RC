@@ -168,7 +168,7 @@ def load_pose(path, default):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-z", type=float, default=0.34)
+    ap.add_argument("--base-z", type=float, default=0.341)
     ap.add_argument("--stand", action="store_true")
     ap.add_argument("--speed", type=float, default=0.5)
     ap.add_argument("--amp", type=float, default=0.7)
@@ -178,6 +178,10 @@ def main():
     ap.add_argument("--rotate-sign", type=int, default=-1)
     ap.add_argument("--pretuck-scale", type=float, default=1.15)
     ap.add_argument("--config-dir", default="", help="放 home.txt / pretuck.txt 的目录")
+    ap.add_argument("--kinematic-walk", action="store_true",
+                    help="机身按步长/周期匀速平移（支撑脚不打滑，视觉上是真走）")
+    ap.add_argument("--home-from-gait", action="store_true",
+                    help="用步态站立相的姿态作为 home（仿真里不会一开始就下蹲）")
     ap.add_argument("--home-theta", type=float, nargs=2, default=None,
                     help="直接指定 home 关节角（度），覆盖文件")
     ap.add_argument("--pretuck-theta", type=float, nargs=2, default=None,
@@ -191,7 +195,7 @@ def main():
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--no-trot", action="store_true", help="四条腿同相（不是对角步态）")
     ap.add_argument("--free", action="store_true", help="去掉支撑架和固定基座，让四足自己走")
-    ap.add_argument("--target-z", type=float, default=0.315, help="期望机身高度")
+    ap.add_argument("--target-z", type=float, default=0.341, help="期望机身高度")
     ap.add_argument("--kz", type=float, default=1.5, help="高度反馈 P（关节角/米）")
     ap.add_argument("--kdz", type=float, default=0.3, help="高度反馈 D")
     ap.add_argument("--katt", type=float, default=0.0, help="姿态反馈（roll/pitch -> 关节角）")
@@ -265,7 +269,10 @@ def main():
     q_home, q_pre, q_fwd = {}, {}, {}
     for L, leg in legs.items():
         leg.last = None
-        q_home[L] = leg.ik(p_home, np.zeros(2))
+        if args.home_from_gait:
+            q_home[L] = Q[L][int(0.30 * len(rows)) % len(rows)].copy()
+        else:
+            q_home[L] = leg.ik(p_home, np.zeros(2))
         q_pre[L] = leg.ik(p_pre, q_home[L])
         q_fwd[L] = Q[L][int(0.90 * len(rows)) % len(rows)]
 
@@ -297,6 +304,25 @@ def main():
                     d.ctrl[act(L, "rear")] = qq_map[L][0]
                     d.ctrl[act(L, "front")] = qq_map[L][1]
                 mujoco.mj_step(m, d)
+        if STATE == "TROT":
+            for L in LEGS:
+                if legs[L].site is None:
+                    continue
+                ph = ((t - t_state)/period + 0.90 + (0.0 if args.no_trot else PHASE_OFFSET[L])) % 1.0
+                pw = d.site_xpos[legs[L].site].copy()
+                if ph < 0.6:
+                    anchor = stats.setdefault("anchor_" + L, pw)
+                    slip = np.linalg.norm(pw - anchor)
+                    stats["slip_" + L] = max(stats.get("slip_" + L, 0.0), slip)
+                else:
+                    stats.pop("anchor_" + L, None)
+        for L in LEGS:
+            if legs[L].site is not None:
+                zf = d.site_xpos[legs[L].site][2]
+                if zf < stats["min_foot"]:
+                    stats["min_foot"] = zf
+        if d.qpos[2] < stats["min_base"]:
+            stats["min_base"] = d.qpos[2]
             mujoco.mj_forward(m, d)
             out = {}
             for L in LEGS:
@@ -374,6 +400,7 @@ def main():
         h11 = u**3 - u**2
         return h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
 
+    stats = {"min_foot": 9.9, "min_base": 9.9}
     STATE = "START"
     t_state = 0.0
     tv = 0.0
@@ -404,6 +431,11 @@ def main():
                 print("[状态] TROT（开始对角步态）")
         else:
             el = t - t_state
+            if args.kinematic_walk:
+                # 机身按 S/T 匀速前进（沿 +y），支撑相脚相对地面不动
+                v_body = args.v_base * args.speed   # 步长/支撑时间 == 支撑脚相对机身的速度
+                d.qpos[1] = v_body * (t - t3)
+                d.qvel[1] = v_body
             # 机身稳定外环：高度 + 姿态 -> 每条腿的足端竖直修正 -> 关节修正
             corr = {}
             if args.free:
@@ -427,6 +459,25 @@ def main():
                 d.ctrl[act(L, "front")] = Q[L][idx, 1] + dq[1]
 
         mujoco.mj_step(m, d)
+        if STATE == "TROT":
+            for L in LEGS:
+                if legs[L].site is None:
+                    continue
+                ph = ((t - t_state)/period + 0.90 + (0.0 if args.no_trot else PHASE_OFFSET[L])) % 1.0
+                pw = d.site_xpos[legs[L].site].copy()
+                if ph < 0.6:
+                    anchor = stats.setdefault("anchor_" + L, pw)
+                    slip = np.linalg.norm(pw - anchor)
+                    stats["slip_" + L] = max(stats.get("slip_" + L, 0.0), slip)
+                else:
+                    stats.pop("anchor_" + L, None)
+        for L in LEGS:
+            if legs[L].site is not None:
+                zf = d.site_xpos[legs[L].site][2]
+                if zf < stats["min_foot"]:
+                    stats["min_foot"] = zf
+        if d.qpos[2] < stats["min_base"]:
+            stats["min_base"] = d.qpos[2]
         if renderer is not None and k % 20 == 0:
             renderer.update_scene(d, camera=cam)
             frames.append(renderer.render().copy())
@@ -438,6 +489,10 @@ def main():
                 break
         k += 1
 
+    print(f"过程最低：足端 {stats['min_foot']:+.3f} m  机身 {stats['min_base']:.3f} m")
+    if any(k.startswith("slip_") for k in stats):
+        sl = {L: stats.get("slip_" + L, 0.0) * 1000 for L in LEGS}
+        print("支撑相足端最大滑移：" + "  ".join(f"{L} {sl[L]:.0f} mm" for L in LEGS))
     if args.free:
         p1 = d.qpos[0:3]
         w, xq, yq, zq = d.qpos[3:7]
