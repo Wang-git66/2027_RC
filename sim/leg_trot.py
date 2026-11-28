@@ -191,6 +191,7 @@ def main():
     ap.add_argument("--forward-time", type=float, default=0.8)
     ap.add_argument("--gif", default="")
     ap.add_argument("--duration", type=float, default=0.0)
+    ap.add_argument("--distance", type=float, default=0.0, help="走出多少米后停止（0=不限）")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--no-trot", action="store_true", help="四条腿同相（不是对角步态）")
@@ -406,6 +407,7 @@ def main():
         return h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
 
     stats = {"min_foot": 9.9, "min_base": 9.9}
+    start_pos = d.qpos[0:3].copy()
 
     STATE = "START"
     t_state = 0.0
@@ -424,6 +426,11 @@ def main():
             t = _time.monotonic() - t_wall0
         if args.duration > 0 and t > args.duration:
             break
+        if args.distance > 0:
+            walked = float(np.linalg.norm((d.qpos[0:2] - start_pos[0:2])))
+            if walked >= args.distance and STATE == "TROT":
+                print(f"[完成] 已走 {walked:.2f} m，用时 {t:.1f} s，停止")
+                break
 
         if STATE == "START":
             if t <= t3:
