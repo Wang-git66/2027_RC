@@ -59,6 +59,14 @@ def build(base_z, stand, free=False, friction=1.0):
                          r'\1actuatorfrcrange="-60 60"', src)
             acts.append(f'    <position name="act_{leg}_{k}" joint="{jn}" kp="40" kv="2" forcerange="-60 60"/>')
     acts.append("  </actuator>")
+    # 棋盘格地面，便于观察位移/打滑
+    src = src.replace('<asset>', (
+        '<asset>\n'
+        '    <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.72 0.76 0.80" '
+        'rgb2="0.50 0.55 0.60" width="512" height="512"/>\n'
+        '    <material name="grid_mat" texture="grid_tex" texrepeat="12 12" reflectance="0.05"/>'), 1)
+    src = src.replace('<geom name="floor" type="plane" size="3 3 0.05" pos="0 0 0"',
+                      '<geom name="floor" type="plane" size="3 3 0.05" pos="0 0 0" material="grid_mat"')
     src = re.sub(r'<key name="home" qpos="[^"]*"/>', '<key name="home" qpos="' + ' '.join(['0'] * 16) + '"/>', src)
     if stand:
         plate_z = base_z - 0.095

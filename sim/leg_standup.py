@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--kv", type=float, default=3.0, help="位置执行器阻尼")
     ap.add_argument("--damping", type=float, default=1.5, help="关节阻尼（抑制抖动）")
     ap.add_argument("--view", action="store_true")
+    ap.add_argument("--keep-open", action="store_true", default=True,
+                    help="动作结束后不关闭窗口，一直保持（默认开）")
     ap.add_argument("--gif", default="")
     args = ap.parse_args()
 
@@ -190,6 +192,13 @@ def main():
         vel = np.degrees(np.abs(np.diff(C, axis=0)).max() / dt)
         acc = np.degrees(np.abs(np.diff(C, 2, axis=0)).max() / dt**2)
         print(f"指令平滑度：最大角速度 {vel:.1f} °/s，最大角加速度 {acc:.0f} °/s²")
+    if viewer is not None and args.keep_open:
+        print("动作完成，窗口保持打开（关窗或 Ctrl+C 退出）")
+        while viewer.is_running():
+            viewer.sync()
+            import time as _t
+            _t.sleep(0.02)
+
     if frames:
         from PIL import Image
         imgs = [Image.fromarray(f) for f in frames]
