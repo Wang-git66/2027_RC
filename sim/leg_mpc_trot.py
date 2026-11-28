@@ -538,8 +538,10 @@ def main():
                             + args.lift * np.sin(np.pi * u_ph) ** 2
                 # 先往后兜：只有前半段，u=0.25 处最大，u=0.5 回到 0
                 if args.cock > 0 and u_ph < 0.5:
+                    # 后兜是"朝行进反方向先兜一下"，倒退时要镜像
+                    sgn = 1.0 if (args.v_cmd + v_trim) >= 0 else -1.0
                     p = np.array(p, float)
-                    p[1] -= args.cock * np.sin(2.0 * np.pi * u_ph)
+                    p[1] -= sgn * args.cock * np.sin(2.0 * np.pi * u_ph)
                 # 收腿：中段把足端朝髋正下方收 tuck（4u(1-u) 是 0→1→0 的钟形）
                 if args.tuck > 0:
                     bell = 4.0 * u_ph * (1.0 - u_ph)
