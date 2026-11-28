@@ -67,8 +67,8 @@ def main():
     ap.add_argument("--sway-tau", type=float, default=0.25,
                     help="sway 目标低通时间常数 s（换腿时抹平参考跳变）")
     ap.add_argument("--k-raibert", type=float, default=0.08)
-    ap.add_argument("--swing-curve", default="bezier", choices=["bezier", "quintic"],
-                    help="摆动足端轨迹：bezier=三次贝塞尔（默认），quintic=旧的直线+sin^2")
+    ap.add_argument("--swing-curve", default="bezier", choices=["bezier", "quintic", "csv"],
+                    help="摆动足端轨迹：bezier（默认）/ quintic（旧）/ csv（leg_one.csv 的真实弧线）")
     ap.add_argument("--cock", type=float, default=0.02,
                     help="摆动前半段足端先往后兜多少 m（增大膝关节扫角，不改变步长）")
     ap.add_argument("--tuck", type=float, default=0.04,
@@ -248,6 +248,27 @@ def main():
                  fz_min=args.fz_min, fz_max=args.fz_max,
                  mass=mass, g=G, n_feet=len(LEGS))
     mpc.build(srb, x_ref0)
+
+    # ---- 读取真机单腿记录（leg_one.csv）里的摆动弧线 ----
+    csv_swing = None
+    if args.swing_curve == "csv":
+        import csv as _csv
+        fp = os.path.join(HERE, "leg_one.csv")
+        rows = []
+        with open(fp, newline="") as f:
+            for row in _csv.DictReader(f):
+                rows.append({k: float(v) for k, v in row.items()})
+        sw = [r for r in rows if r["support"] < 0.5]
+        if len(sw) > 4:
+            y0c, y1c = sw[0]["y"], sw[-1]["y"]
+            zz = [r["z"] for r in sw]
+            zmin, zmax = min(zz), max(zz)
+            uu = [i / (len(sw) - 1) for i in range(len(sw))]
+            yy = [(r["y"] - y0c) / max(y1c - y0c, 1e-9) for r in sw]
+            zr = [(r["z"] - zmin) / max(zmax - zmin, 1e-9) for r in sw]
+            csv_swing = (np.array(uu), np.array(yy), np.array(zr))
+            print(f"  摆动轨迹取自 leg_one.csv：{len(sw)} 点，"
+                  f"单腿步长 {abs(y1c-y0c)*1000:.0f}mm，抬腿 {(zmax-zmin)*1000:.0f}mm")
 
     if args.gait == "walk":
         PHASE0 = PHASE_WALK
@@ -533,7 +554,13 @@ def main():
                     # 时间参数：五次 smoothestep，保证首末速度/加速度为 0
                     s5 = 10 * u_ph ** 3 - 15 * u_ph ** 4 + 6 * u_ph ** 5
                     a, b = np.array(p0[L], float), np.array(p1[L], float)
-                    if args.swing_curve == "bezier":
+                    if args.swing_curve == "csv" and csv_swing is not None:
+                        uu, yy, zz = csv_swing
+                        yr = float(np.interp(u_ph, uu, yy))
+                        zr = float(np.interp(u_ph, uu, zz))
+                        p = np.array([a[0], a[1] + (b[1] - a[1]) * yr,
+                                      z_ground + args.lift * zr])
+                    elif args.swing_curve == "bezier":
                         # 三次贝塞尔（顶点 = 抬腿高度）：
                         #   水平控制点放在 1/3、2/3 处 -> 水平近似匀速，不会甩
                         #   竖直控制点抬到 4/3·lift   -> 曲线顶点 = 3/4·hc = lift
