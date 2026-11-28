@@ -85,6 +85,9 @@ int main(int argc, char** argv) {
     double duration = 30.0;
     double tuck_z = -0.20, land_z = kStandZ;
     double tuck_hold = 2.0, land_time = 2.0, reach_time = 1.5, hold = 0.0;
+    double pre_tuck_z = -0.210;   // 起步前"小幅收腿"的足端高度（比全收 -0.20 浅）
+    double pre_tuck_time = 0.6;   // 小幅收腿用时
+    double forward_time = 0.8;    // 前伸用时
     double reset_time = 2.0, tuck_time = 1.0, home_time = 3.0;
     double step_blend = 0.3;   // 收腿位 -> 抬到摆动位 的过渡时间
     double limit_deg = 85.0;
@@ -94,6 +97,8 @@ int main(int argc, char** argv) {
     double max_rate = 4.0;   // 指令最大变化率 rad/s（防突跳）
     int calib = 0;
     bool dry = false, read_only = false, save_home = false, use_home_file = true;
+    bool lock_off = false;
+    bool off_from_cli = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -103,8 +108,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--id2")) { if (auto v = next()) id2 = std::atoi(v); }
         else if (!std::strcmp(a, "--sign1")) { if (auto v = next()) sign1 = std::atoi(v); }
         else if (!std::strcmp(a, "--sign2")) { if (auto v = next()) sign2 = std::atoi(v); }
-        else if (!std::strcmp(a, "--off1")) { if (auto v = next()) off1 = std::atof(v); }
-        else if (!std::strcmp(a, "--off2")) { if (auto v = next()) off2 = std::atof(v); }
+        else if (!std::strcmp(a, "--off1")) { if (auto v = next()) { off1 = std::atof(v); off_from_cli = true; } }
+        else if (!std::strcmp(a, "--off2")) { if (auto v = next()) { off2 = std::atof(v); off_from_cli = true; } }
         else if (!std::strcmp(a, "--kp")) { if (auto v = next()) kp_out = std::atof(v); }
         else if (!std::strcmp(a, "--kd")) { if (auto v = next()) kd_out = std::atof(v); }
         else if (!std::strcmp(a, "--slow")) { if (auto v = next()) slow = std::atof(v); }
@@ -121,6 +126,9 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--reset-time")) { if (auto v = next()) reset_time = std::atof(v); }
         else if (!std::strcmp(a, "--tuck-time")) { if (auto v = next()) tuck_time = std::atof(v); }
         else if (!std::strcmp(a, "--home-time")) { if (auto v = next()) home_time = std::atof(v); }
+        else if (!std::strcmp(a, "--pre-tuck-z")) { if (auto v = next()) pre_tuck_z = std::atof(v); }
+        else if (!std::strcmp(a, "--pre-tuck-time")) { if (auto v = next()) pre_tuck_time = std::atof(v); }
+        else if (!std::strcmp(a, "--forward-time")) { if (auto v = next()) forward_time = std::atof(v); }
         else if (!std::strcmp(a, "--rotate-deg")) { if (auto v = next()) rotate_deg = std::atof(v); }
         else if (!std::strcmp(a, "--smooth")) { if (auto v = next()) smooth_tau = std::atof(v); }
         else if (!std::strcmp(a, "--step-height")) { if (auto v = next()) step_height = std::atof(v); }
@@ -130,6 +138,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--read")) { read_only = true; }
         else if (!std::strcmp(a, "--save-home")) { save_home = true; }
         else if (!std::strcmp(a, "--no-home")) { use_home_file = false; }
+        else if (!std::strcmp(a, "--lock-off")) { lock_off = true; }
         else if (!std::strcmp(a, "--help") || !std::strcmp(a, "-h")) {
             std::printf(
                 "用法: leg_gait_real [选项]\n"
@@ -156,6 +165,8 @@ int main(int argc, char** argv) {
     double tuck1, tuck2, land1, land2;
     if (!ikAt(0.0, tuck_z, &tuck1, &tuck2)) { std::printf("收腿逆解失败\n"); return 2; }
     if (!ikAt(0.0, land_z, &land1, &land2)) { std::printf("落地逆解失败\n"); return 2; }
+    double pre1, pre2;
+    if (!ikAt(0.0, pre_tuck_z, &pre1, &pre2)) { std::printf("小幅收腿逆解失败\n"); return 2; }
     const LegSample reach = sampleAt(0.90);
     const LegSample stand = sampleAt(0.30);
 
@@ -222,6 +233,19 @@ int main(int argc, char** argv) {
         data[k].motorType = MotorType::GO_M8010_6;
     }
 
+    // 固定的零偏：优先用 --off，其次用 ~/.leg_gait_off.txt（和 home 配套，定死后不再变）
+    const char* off_path = "/home/wh/.leg_gait_off.txt";
+    if (!off_from_cli) {
+        if (FILE* f = std::fopen(off_path, "r")) {
+            double a = 0, b = 0;
+            if (std::fscanf(f, "%lf %lf", &a, &b) == 2) {
+                off1 = a; off2 = b;
+                std::printf("  固定零偏（%s）: off1=%+.4f off2=%+.4f\n", off_path, off1, off2);
+            }
+            std::fclose(f);
+        }
+    }
+
     // 读启动位置：始终先读实际角度；再把「定死的 home」作为起止点
     const char* home_path = "/home/wh/.leg_gait_home.txt";
     double th_actual1 = stand.theta1, th_actual2 = stand.theta2;
@@ -252,6 +276,18 @@ int main(int argc, char** argv) {
                             a, b, home_path);
             }
             std::fclose(f);
+        }
+    }
+    if (lock_off) {
+        // 当前姿态就是 home：反过来算 off，使 θ(当前) == home
+        const double s1 = (sign1 > 0) ? 1.0 : -1.0;
+        const double s2 = (sign2 > 0) ? 1.0 : -1.0;
+        off1 = th_start1 - data[0].q / (s1 * gear);
+        off2 = th_start2 - data[1].q / (s2 * gear);
+        if (FILE* f = std::fopen(off_path, "w")) {
+            std::fprintf(f, "%.6f %.6f\n", off1, off2);
+            std::fclose(f);
+            std::printf("  已锁定零偏 -> %s : off1=%+.4f off2=%+.4f\n", off_path, off1, off2);
         }
     }
     if (save_home) {
@@ -331,9 +367,10 @@ int main(int argc, char** argv) {
     double th1_f = th_actual1, th2_f = th_actual2;
     bool resetting = false;
     int ik_fail = 0;
+    double gait_phase0 = 0.30;
     double reset_th1 = th_actual1, reset_th2 = th_actual2;
 
-    std::printf("状态机：GOTO_HOME -> RAMP_TUCK -> TUCK -> SWINGIN(落地) -> GAIT -> RESET\n");
+    std::printf("状态机：GOTO_HOME -> PRE_TUCK(小收) -> FORWARD(前伸) -> GAIT -> RESET\n");
 
     while (!g_stop) {
         const auto now = std::chrono::steady_clock::now();
@@ -351,38 +388,28 @@ int main(int argc, char** argv) {
         }
 
         if (!std::strcmp(state, "GOTO_HOME")) {
-            // 无论启动时腿在哪，先平滑回到定死的 home
             const double T = (home_time > 1e-3) ? home_time : 1e-3;
             const double u = smooth(el / T);
             th1 = (1 - u) * th_actual1 + u * th_start1;
             th2 = (1 - u) * th_actual2 + u * th_start2;
-            if (el >= T) { state = "RAMP_TUCK"; state_t0 = t; std::printf("[状态] RAMP_TUCK\n"); }
+            if (el >= T) { state = "PRE_TUCK"; state_t0 = t; std::printf("[状态] PRE_TUCK（小幅收腿）\n"); }
 
-        } else if (!std::strcmp(state, "RAMP_TUCK")) {
-            const double k = smooth(el / tuck_time);
-            th1 = (1 - k) * th_start1 + k * tuck1;
-            th2 = (1 - k) * th_start2 + k * tuck2;
-            if (k >= 1.0) { state = "TUCK"; state_t0 = t; std::printf("[状态] TUCK\n"); }
+        } else if (!std::strcmp(state, "PRE_TUCK")) {
+            // 先收一小部分（足端从站高抬到 pre_tuck_z）
+            const double k = smooth(el / (pre_tuck_time > 1e-3 ? pre_tuck_time : 1e-3));
+            th1 = (1 - k) * th_start1 + k * pre1;
+            th2 = (1 - k) * th_start2 + k * pre2;
+            if (el >= pre_tuck_time) { state = "FORWARD"; state_t0 = t; std::printf("[状态] FORWARD（前伸）\n"); }
 
-        } else if (!std::strcmp(state, "TUCK")) {
-            th1 = tuck1; th2 = tuck2;
-            if (el >= tuck_hold) { state = "SWINGIN"; state_t0 = t; std::printf("[状态] SWINGIN（落地）\n"); }
-
-        } else if (!std::strcmp(state, "SWINGIN")) {
-            // 收腿 -> 落地（不额外迈步）
-            const double T = (land_time > 1e-6) ? land_time : 1e-6;
-            const double u = el / T;
-            th1 = hermite3(tuck1, land1, land1, u);
-            th2 = hermite3(tuck2, land2, land2, u);
-            if (u >= 1.0) {
-                th1 = land1; th2 = land2;
-                state = "GAIT"; state_t0 = t;
-                std::printf("[状态] GAIT（落地后直接开始步态）\n");
-            }
-
-        } else if (!std::strcmp(state, "HOLD")) {
-            th1 = reach.theta1; th2 = reach.theta2;
-            if (el >= hold) { state = "GAIT"; state_t0 = t; std::printf("[状态] GAIT\n"); }
+        } else if (!std::strcmp(state, "FORWARD")) {
+            // 从收腿位向前伸到摆动位（相位 0.90），再进入步态
+            const double k = smooth(el / (forward_time > 1e-3 ? forward_time : 1e-3));
+            double g1, g2;
+            if (!gaitTheta(0.90, g1, g2)) { g1 = reach.theta1; g2 = reach.theta2; }
+            th1 = (1 - k) * pre1 + k * g1;
+            th2 = (1 - k) * pre2 + k * g2;
+            if (el >= forward_time) { state = "GAIT"; gait_phase0 = 0.90; state_t0 = t;
+                std::printf("[状态] GAIT（前伸后进入步态）\n"); }
 
         } else if (!std::strcmp(state, "RESET")) {
             const double k = smooth(el / reset_time);
@@ -390,7 +417,7 @@ int main(int argc, char** argv) {
             th2 = (1 - k) * reset_th2 + k * th_start2;
 
         } else {  // GAIT
-            const double phase = std::fmod(0.30 + el * slow / kPeriod, 1.0);
+            const double phase = std::fmod(gait_phase0 + el * slow / kPeriod, 1.0);
             double g1, g2;
             if (gaitTheta(phase, g1, g2)) {
                 th1 = g1;
