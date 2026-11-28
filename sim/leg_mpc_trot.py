@@ -44,10 +44,10 @@ def main():
     ap.add_argument("--lift", type=float, default=0.06, help="抬腿高度 m")
     ap.add_argument("--t-hold", type=float, default=0.8,
                     help="起步前先原地静止这么久（四脚着地，速度 0）")
-    ap.add_argument("--crouch", type=float, default=0.25,
-                    help="起身前先蹲到这个机身高度（0=不蹲）")
-    ap.add_argument("--t-crouch", type=float, default=0.9, help="蹲下用时 s")
-    ap.add_argument("--t-stand", type=float, default=1.0, help="起身用时 s")
+    ap.add_argument("--getup", type=int, default=1, help="从趴卧开始（0=直接站立起步）")
+    ap.add_argument("--lie-foot", type=float, default=0.13,
+                    help="趴卧时足端到髋的竖直距离（越小越趴）")
+    ap.add_argument("--t-rise", type=float, default=2.0, help="起身用时 s")
     ap.add_argument("--t-accel", type=float, default=1.2, help="起步加速用时 s")
     ap.add_argument("--force-gain-static", type=float, default=0.92,
                     help="腿不动时的力增益（站立标定值）；腿一动阻尼吃掉力矩，"
@@ -166,6 +166,37 @@ def main():
                              - 2.0 * d.qvel[m.jnt_dofadr[jid]]
         mujoco.mj_step(m, d)
 
+    # ---- 趴卧起始位形：关节目标从站姿平滑插值到趴姿（不能直接重置，
+    #      闭链会弹；插值下去机身自然落到地面，和 leg_standup.py 一个路子）----
+    z_stand = float(d.qpos[2])
+    z_lie = z_stand
+    if args.getup:
+        q_lie = {}
+        for L in LEGS:
+            legs[L].last = None
+            q_lie[L] = legs[L].ik(np.array([0.0, -args.lie_foot]),
+                                  np.array(q_stand[L]))
+        t_down, t_settle_lie = 1.0, 0.4
+        n1 = int(t_down / dt)
+        for i in range(n1):
+            u = i / max(n1 - 1, 1)
+            u = u * u * (3.0 - 2.0 * u)
+            for L in LEGS:
+                q = (1.0 - u) * np.array(q_stand[L]) + u * np.array(q_lie[L])
+                for k, ref in (("rear", q[0]), ("front", q[1])):
+                    ai, jid = act(L, k), m.actuator_trnid[act(L, k), 0]
+                    d.ctrl[ai] = 40.0 * (ref - d.qpos[m.jnt_qposadr[jid]]) \
+                                 - 2.0 * d.qvel[m.jnt_dofadr[jid]]
+            mujoco.mj_step(m, d)
+        for _ in range(int(t_settle_lie / dt)):
+            for L in LEGS:
+                for k, ref in (("rear", q_lie[L][0]), ("front", q_lie[L][1])):
+                    ai, jid = act(L, k), m.actuator_trnid[act(L, k), 0]
+                    d.ctrl[ai] = 40.0 * (ref - d.qpos[m.jnt_qposadr[jid]]) \
+                                 - 2.0 * d.qvel[m.jnt_dofadr[jid]]
+            mujoco.mj_step(m, d)
+        z_lie = float(d.qpos[2])
+
     def foot_jac(L):
         leg = legs[L]
         q1, q2 = d.qpos[leg.adr[0]], d.qpos[leg.adr[1]]
@@ -183,7 +214,7 @@ def main():
     mass, com, I = composite_inertia(m, d)
     feet = np.array([d.site_xpos[legs[L].site] for L in LEGS])
     srb = SRB(mass, com, I, feet, g=G)
-    z_ref = args.z_target if args.z_target is not None else float(d.qpos[2])
+    z_ref = args.z_target if args.z_target is not None else z_stand
     foot_z0 = np.array([d.site_xpos[legs[L].site][2] for L in LEGS])
     z_ground = float(foot_z0.mean())
     x_ref0 = np.array([0.0, z_ref, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], float)
@@ -278,22 +309,18 @@ def main():
         roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
         pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
 
-        # 起步序列：静止 -> 蹲 -> 起身 -> 平滑加速
-        t1 = args.t_hold
-        t2 = t1 + args.t_crouch
-        t3 = t2 + args.t_stand
-        z_low = min(args.crouch, z_ref) if args.crouch > 0 else z_ref
-
+        # 起步序列：趴卧 -> 起身 -> 站定 0.5s -> 平滑加速 -> 行走
         def _smooth(x):
             x = float(np.clip(x, 0.0, 1.0))
             return x * x * (3.0 - 2.0 * x)
 
-        if t < t1:
-            z_cmd = z_ref
+        t_hold = args.t_hold                  # 趴着不动
+        t2 = t_hold + args.t_rise             # 站起来
+        t3 = t2 + 0.5                         # 站定
+        if t < t_hold:
+            z_cmd = z_lie
         elif t < t2:
-            z_cmd = z_ref + (z_low - z_ref) * _smooth((t - t1) / max(args.t_crouch, 1e-6))
-        elif t < t3:
-            z_cmd = z_low + (z_ref - z_low) * _smooth((t - t2) / max(args.t_stand, 1e-6))
+            z_cmd = z_lie + (z_ref - z_lie) * _smooth((t - t_hold) / max(args.t_rise, 1e-6))
         else:
             z_cmd = z_ref
         t_gait = max(0.0, t - t3)
