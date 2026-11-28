@@ -42,8 +42,8 @@ def main():
     ap.add_argument("--duty", type=float, default=None,
                     help="支撑相占比（默认 walk 0.75 / trot 0.85：0.85 时腾空 5%%、roll 3°，"
                          "0.75 时腾空 10%%、roll 9°）")
-    ap.add_argument("--lift", type=float, default=0.03,
-                    help="抬腿高度 m（越小越不像弹跳）")
+    ap.add_argument("--lift", type=float, default=0.04,
+                    help="抬腿高度 m")
     ap.add_argument("--kp-hold", type=float, default=0.0,
                     help="支撑脚水平钉住刚度 N/m（实测：开启反而滑得更多，别用）")
     ap.add_argument("--kd-hold", type=float, default=30.0, help="支撑脚水平阻尼 N·s/m")
@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--k-raibert", type=float, default=0.08)
     ap.add_argument("--swing-curve", default="bezier", choices=["bezier", "quintic"],
                     help="摆动足端轨迹：bezier=三次贝塞尔（默认），quintic=旧的直线+sin^2")
+    ap.add_argument("--tuck", type=float, default=0.03,
+                    help="摆动中段把足端朝髋部收多少 m（相当于小臂收缩/收腿）")
     ap.add_argument("--bz-ctrl", type=float, default=0.30,
                     help="贝塞尔控制点的纵向提前量（占步长比例）")
     ap.add_argument("--bz-height", type=float, default=1.35,
@@ -532,6 +534,11 @@ def main():
                         p = a + (b - a) * s5
                         p[2] = (1 - s5) * a[2] + s5 * z_ground \
                             + args.lift * np.sin(np.pi * u_ph) ** 2
+                # 收腿：中段把足端朝髋正下方收 tuck（4u(1-u) 是 0→1→0 的钟形）
+                if args.tuck > 0:
+                    bell = 4.0 * u_ph * (1.0 - u_ph)
+                    p = np.array(p, float)
+                    p[1] += (hip_now(L)[1] - p[1]) * args.tuck * bell / 0.05
                 swing_dbg[L] = (float(p[1]), float(p[2]), float(u_ph))
                 hip = legs[L].hip
                 qref = legs[L].ik(np.array([p[1] - hip[1], p[2] - hip[2]]),
