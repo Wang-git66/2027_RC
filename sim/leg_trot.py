@@ -409,7 +409,23 @@ def main():
         h11 = u**3 - u**2
         return h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
 
+    # 一开始就把腿摆到 home 姿态（否则前几帧腿是零位，看起来"悬空"）
+    for L in LEGS:
+        leg = legs[L]
+        d.qpos[leg.adr[0]] = q_home[L][0]
+        d.qpos[leg.adr[1]] = q_home[L][1]
+        for cfg_side in ("calf_rear_joint", "calf_front_joint"):
+            jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{L}_{cfg_side}")
+            if jid >= 0:
+                d.qpos[m.jnt_qposadr[jid]] = 0.0
+    mujoco.mj_forward(m, d)
+    # 预热：让闭链约束收敛，避免开头几帧腿是"散"的
+    for _ in range(400):
+        mujoco.mj_step(m, d)
+    d.xfrc_applied[:] = 0.0
     stats = {"min_foot": 9.9, "min_base": 9.9}
+    print(f"起始足端高度: " + "  ".join(
+        f"{L} {d.site_xpos[legs[L].site][2]:+.3f}" for L in LEGS if legs[L].site is not None))
     start_pos = d.qpos[0:3].copy()
 
     STATE = "START"
