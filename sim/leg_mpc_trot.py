@@ -63,7 +63,12 @@ def main():
                     help="落点下压量：保证脚踩实，而不是悬空到相位末")
     ap.add_argument("--mpc-hz", type=float, default=50.0)
     ap.add_argument("--horizon", type=int, default=15)
-    ap.add_argument("--mu", type=float, default=0.8)
+    ap.add_argument("--mu", type=float, default=0.8, help="MPC 摩擦锥系数（应 ≤ 地面摩擦）")
+    ap.add_argument("--friction", type=float, default=1.2, help="地面摩擦系数")
+    ap.add_argument("--push-y", type=float, default=0.0, help="前后方向阶跃推力 N")
+    ap.add_argument("--push-x", type=float, default=0.0, help="横向阶跃推力 N（x 不可控，最狠的测试）")
+    ap.add_argument("--push-start", type=float, default=3.0)
+    ap.add_argument("--push-time", type=float, default=0.2)
     ap.add_argument("--fz-min", type=float, default=1.0)
     ap.add_argument("--fz-max", type=float, default=120.0)
     ap.add_argument("--tau-max", type=float, default=60.0)
@@ -83,9 +88,12 @@ def main():
     import mujoco
 
     z0 = 0.28 if args.z_target is None else args.z_target
-    path = build(z0, False, free=True, friction=1.2)
+    path = build(z0, False, free=True, friction=args.friction)
     m = mujoco.MjModel.from_xml_path(path)
     d = mujoco.MjData(m)
+    base_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+    if base_bid < 0:
+        base_bid = 1
     for ai in range(m.nu):
         m.actuator_gainprm[ai, 0] = 1.0
         m.actuator_biasprm[ai, :] = 0.0
@@ -240,7 +248,7 @@ def main():
     f[:, 1] = mpc.fz_nom
 
     n_steps = int(round(args.duration / dt))
-    z_h, y_h, rp_h = [], [], []
+    z_h, y_h, rp_h, x_h = [], [], [], []
     cmd_h, solve_ms, iters, n_bad = [], [], [], 0
     gz_h = []
     t = 0.0
@@ -249,6 +257,14 @@ def main():
 
     for step in range(n_steps):
         w, xq, yq, zq = d.qpos[3:7]
+        # 阶跃扰动（作用在机身上）
+        d.xfrc_applied[:] = 0.0
+        if args.push_start <= t < args.push_start + args.push_time:
+            if args.push_y:
+                d.xfrc_applied[base_bid, 1] = args.push_y
+            if args.push_x:
+                d.xfrc_applied[base_bid, 0] = args.push_x
+
         roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
         pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
 
@@ -382,6 +398,7 @@ def main():
         mujoco.mj_step(m, d)
         z_h.append(float(d.qpos[2]))
         y_h.append(float(d.qpos[1]))
+        x_h.append(float(d.qpos[0]))
         rp_h.append((float(roll), float(pitch)))
         cmd_h.append(float(f_new[:, 1].sum()))
         gz_h.append(ground_fz())
@@ -420,6 +437,14 @@ def main():
     print(f"前进 {y[-1]-y[0]:+.3f} m   平均速度 {(y[-1]-y[0])/max(t,1e-6):+.3f} m/s")
     print(f"高度 {z.min():.3f}~{z.max():.3f} m（末段均值 {z[-n_tail:].mean():.3f}，"
           f"目标 {z_ref:.3f}）")
+    if args.push_x or args.push_y:
+        xa = np.array(x_h); ya = np.array(y_h)
+        print(f"扰动：push_x={args.push_x:+g} N  push_y={args.push_y:+g} N，"
+              f"持续 {args.push_time}s")
+        print(f"  横向偏移 max {np.abs(xa-xa[0]).max()*1000:.1f} mm，"
+              f"残余 {(xa[-1]-xa[0])*1000:+.1f} mm；"
+              f"纵向：扰动前后速度 {np.abs(np.mean(np.diff(ya[int(0.5/dt):int(args.push_start/dt)]))/dt):.2f}"
+              f" -> {np.abs(np.mean(np.diff(ya[-int(0.5/dt):]))/dt):.2f} m/s")
     print(f"姿态 |roll|max {np.degrees(np.abs(rp[:,0]).max()):.1f}°  "
           f"|pitch|max {np.degrees(np.abs(rp[:,1]).max()):.1f}°")
     print(f"QP 平均 {np.mean(solve_ms):.2f} ms，{np.mean(iters):.1f} 次迭代，"
