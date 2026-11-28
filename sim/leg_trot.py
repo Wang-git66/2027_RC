@@ -36,9 +36,14 @@ def gait_rows(hz=300, v_base=0.2, step_height=0.08):
         return [{k: float(v) for k, v in r.items()} for r in csv.DictReader(f)]
 
 
-def build(base_z, stand):
+def build(base_z, stand, free=False, friction=1.0):
     src = open(MODEL, encoding="utf-8").read()
-    src = src.replace('<freejoint name="stackforce_free_root_0"/>', "")
+    if not free:
+        src = src.replace('<freejoint name="stackforce_free_root_0"/>', "")
+    else:
+        import re as _re
+        src = _re.sub(r'(<geom name="floor"[^>]*friction=")[^"]*(")',
+                      lambda m: m.group(1) + f"{friction} 0.005 0.0001" + m.group(2), src)
     src = src.replace('<body name="base_link" pos="0 0 0">',
                       f'<body name="base_link" pos="0 0 {base_z}">', 1)
     import re
@@ -178,6 +183,8 @@ def main():
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--no-trot", action="store_true", help="四条腿同相（不是对角步态）")
+    ap.add_argument("--free", action="store_true", help="去掉支撑架和固定基座，让四足自己走")
+    ap.add_argument("--friction", type=float, default=1.0, help="地面摩擦系数")
     args = ap.parse_args()
 
     import mujoco
@@ -193,9 +200,13 @@ def main():
     ty = c * dy - s * dz
     tz = K + (s * dy + c * dz)
 
-    path = build(args.base_z, args.stand)
+    path = build(args.base_z, args.stand, free=args.free, friction=args.friction)
     m = mujoco.MjModel.from_xml_path(path)
     d = mujoco.MjData(m)
+    if args.free:
+        d.qpos[0:3] = [0.0, 0.0, args.base_z]
+        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+    mujoco.mj_forward(m, d)
     legs = {L: LegIK(m, d, L) for L in LEGS}
     # 闭链点 site 没有腿名前缀：按“离哪条腿的髋最近”分配
     site_ids = [i for i in range(m.nsite)
@@ -290,20 +301,23 @@ def main():
         k = min(max(k, 0.0), 1.0)
         return k * k * (3 - 2 * k)
 
+    if args.free:
+        p0 = d.qpos[0:3].copy()
     period = 1.0 / max(args.speed, 1e-6)
     STATE = "HOME"
     t_state = 0.0
     tv = 0.0
     dt = float(m.opt.timestep)
+    t_wall0 = _time.monotonic()
     k = 0
     print("状态机：HOME -> PRE_TUCK -> FORWARD -> TROT")
 
     while True:
-        if args.gif:
+        if args.gif or args.duration > 0:
             t = tv
             tv += dt
         else:
-            t = _time.monotonic()
+            t = _time.monotonic() - t_wall0
         if args.duration > 0 and t > args.duration:
             break
         el = t - t_state
@@ -341,11 +355,17 @@ def main():
         if renderer is not None and k % 20 == 0:
             renderer.update_scene(d, camera=cam)
             frames.append(renderer.render().copy())
+        if viewer is not None:
+            _time.sleep(max(0.0, t_wall0 + tv - _time.monotonic()))
         if viewer is not None and k % 20 == 0:
             viewer.sync()
             if not viewer.is_running():
                 break
         k += 1
+
+    if args.free:
+        p1 = d.qpos[0:3]
+        print(f"机身位移：dx={p1[0]-p0[0]:+.3f} m  dy={p1[1]-p0[1]:+.3f} m  dz={p1[2]-p0[2]:+.3f} m")
 
     if frames:
         from PIL import Image
