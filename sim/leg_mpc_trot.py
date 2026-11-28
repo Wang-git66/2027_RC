@@ -64,6 +64,12 @@ def main():
     ap.add_argument("--sway-tau", type=float, default=0.25,
                     help="sway 目标低通时间常数 s（换腿时抹平参考跳变）")
     ap.add_argument("--k-raibert", type=float, default=0.08)
+    ap.add_argument("--swing-curve", default="bezier", choices=["bezier", "quintic"],
+                    help="摆动足端轨迹：bezier=三次贝塞尔（默认），quintic=旧的直线+sin^2")
+    ap.add_argument("--bz-ctrl", type=float, default=0.30,
+                    help="贝塞尔控制点的纵向提前量（占步长比例）")
+    ap.add_argument("--bz-height", type=float, default=1.35,
+                    help="贝塞尔控制点高度 = 抬腿高度 × 该系数（顶点约 0.75 倍）")
     ap.add_argument("--raibert-cmd", type=float, default=0.0,
                     help="落脚点前馈用 v_cmd 的比例 (0=用实测 v，1=用 v_cmd)")
     ap.add_argument("--ki-v", type=float, default=0.6,
@@ -505,13 +511,27 @@ def main():
                 else:
                     u_ph = (phase_of(L, t_gait) - duty) / (1.0 - duty)
                     u_ph = min(max(u_ph, 0.0), 1.0)
+                    # 时间参数：五次 smoothestep，保证首末速度/加速度为 0
                     s5 = 10 * u_ph ** 3 - 15 * u_ph ** 4 + 6 * u_ph ** 5
-                    a, b = p0[L], p1[L]
-                    p = a + (b - a) * s5
-                    # 落点比地面低一点：抵消 PD 跟踪误差，保证"到相末就已经踩实"，
-                    # 否则会有一段时间是在推空气（机身跟着往下沉）
-                    p[2] = (1 - s5) * a[2] + s5 * z_ground \
-                        + args.lift * np.sin(np.pi * u_ph) ** 2
+                    a, b = np.array(p0[L], float), np.array(p1[L], float)
+                    if args.swing_curve == "bezier":
+                        # 三次贝塞尔（顶点 = 抬腿高度）：
+                        #   水平控制点放在 1/3、2/3 处 -> 水平近似匀速，不会甩
+                        #   竖直控制点抬到 4/3·lift   -> 曲线顶点 = 3/4·hc = lift
+                        hc = args.lift * 4.0 / 3.0
+                        P0 = np.array([a[0], a[1], a[2]])
+                        P3 = np.array([b[0], b[1], z_ground])
+                        P1 = np.array([a[0], a[1] + (b[1] - a[1]) * 0.3333,
+                                       z_ground + hc])
+                        P2 = np.array([b[0], b[1] - (b[1] - a[1]) * 0.3333,
+                                       z_ground + hc])
+                        t1 = 1.0 - s5
+                        p = (t1 ** 3) * P0 + 3 * (t1 ** 2) * s5 * P1 \
+                            + 3 * t1 * (s5 ** 2) * P2 + (s5 ** 3) * P3
+                    else:
+                        p = a + (b - a) * s5
+                        p[2] = (1 - s5) * a[2] + s5 * z_ground \
+                            + args.lift * np.sin(np.pi * u_ph) ** 2
                 swing_dbg[L] = (float(p[1]), float(p[2]), float(u_ph))
                 hip = legs[L].hip
                 qref = legs[L].ik(np.array([p[1] - hip[1], p[2] - hip[2]]),
