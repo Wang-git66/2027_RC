@@ -31,6 +31,8 @@ def main():
     ap.add_argument("--lie-time", type=float, default=1.0, help="趴卧保持时间")
     ap.add_argument("--stand-time", type=float, default=3.0, help="起身用时")
     ap.add_argument("--hold-time", type=float, default=1.5, help="站好后保持")
+    ap.add_argument("--no-drift", action="store_true", default=True,
+                    help="站起时锁住水平位置（原定不动）")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--gif", default="")
     args = ap.parse_args()
@@ -122,6 +124,7 @@ def main():
         cam.distance = 1.4
         cam.lookat[:] = [0.0, 0.0, 0.25]
 
+    x0, y0 = float(d.qpos[0]), float(d.qpos[1])
     dt = float(m.opt.timestep)
     t = 0.0
     k = 0
@@ -143,6 +146,12 @@ def main():
             d.ctrl[act(L, "front")] = q[1]
 
         mujoco.mj_step(m, d)
+        if args.no_drift:
+            # 站起过程不允许水平方向移动：x/y 钉死，只让 z 随腿伸展变化
+            d.qpos[0] = x0
+            d.qpos[1] = y0
+            d.qvel[0] = 0.0
+            d.qvel[1] = 0.0
         z_hist.append(d.qpos[2])
         t += dt
         if renderer is not None and k % 20 == 0:
@@ -156,6 +165,7 @@ def main():
         if k % 500 == 0:
             print(f"  t={t:4.1f}s [{stage}] 机身高度 {d.qpos[2]:.3f} m")
 
+    print(f"水平位移：dx={d.qpos[0]-x0:+.4f} m  dy={d.qpos[1]-y0:+.4f} m")
     z = np.array(z_hist)
     print(f"\n机身高度：起始 {z[0]:.3f} -> 结束 {z[-1]:.3f} m")
     print(f"  最低 {z.min():.3f}  最高 {z.max():.3f}  末段标准差 {z[-500:].std()*1000:.1f} mm")
