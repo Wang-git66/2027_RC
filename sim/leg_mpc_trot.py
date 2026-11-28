@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""第 2 轮：接触时序 + 摆动腿 → MPC 行走
+
+和腿式控制经典结构一致：
+    支撑相：MPC 出接触力（每步只对"该时刻在支撑"的脚分配）
+    摆动相：五次多项式足端轨迹 + Raibert 落脚点 + 关节 PD
+    接触时序：进 MPC 的 horizon（不是只在当前时刻判断），所以迈步前
+               MPC 就知道"下一步只有对角两只脚能出力"
+
+用法：
+  python3 sim/leg_mpc_trot.py --v-cmd 0 --duration 6            # 原地踏步
+  python3 sim/leg_mpc_trot.py --v-cmd 0.05 --duration 10        # 慢走
+  python3 sim/leg_mpc_trot.py --v-cmd 0.1 --duration 10 --view
+"""
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from leg_trot import LEGS, build, LegIK            # noqa: E402
+from srb_mpc import SRB, SRBMPC, G, composite_inertia  # noqa: E402
+
+# 侧序 crawl：LF -> RR -> RF -> LR，任意时刻 3 脚支撑
+PHASE_WALK = {"FL": 0.0, "RR": 0.25, "FR": 0.5, "RL": 0.75}
+# 对角 trot：任意时刻 2 脚支撑
+PHASE_TROT = {"FL": 0.0, "RR": 0.0, "FR": 0.5, "RL": 0.5}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--z-target", type=float, default=None)
+    ap.add_argument("--duration", type=float, default=8.0)
+    ap.add_argument("--v-cmd", type=float, default=0.0, help="期望前进速度 m/s")
+    ap.add_argument("--gait", default="walk", choices=["walk", "trot"])
+    ap.add_argument("--cycle", type=float, default=None, help="步态周期 s（默认 walk 1.2 / trot 0.7）")
+    ap.add_argument("--duty", type=float, default=None, help="支撑相占比（默认 walk 0.75 / trot 0.6）")
+    ap.add_argument("--lift", type=float, default=0.06, help="抬腿高度 m")
+    ap.add_argument("--sway", type=float, default=0.0,
+                    help="抬腿时绕 y 轴的侧倾角 rad（把质心移进支撑三角形，否则裕度为 0）")
+    ap.add_argument("--k-raibert", type=float, default=0.08)
+    ap.add_argument("--kp-swing", type=float, default=80.0)
+    ap.add_argument("--kd-swing", type=float, default=4.0)
+    ap.add_argument("--land-ramp", type=float, default=0.04, help="落地力渐变时间 s")
+    ap.add_argument("--mpc-hz", type=float, default=50.0)
+    ap.add_argument("--horizon", type=int, default=15)
+    ap.add_argument("--mu", type=float, default=0.8)
+    ap.add_argument("--fz-min", type=float, default=1.0)
+    ap.add_argument("--fz-max", type=float, default=120.0)
+    ap.add_argument("--tau-max", type=float, default=60.0)
+    ap.add_argument("--force-gain", type=float, default=0.92)
+    ap.add_argument("--w-pos", type=float, nargs=2, default=[60.0, 800.0])
+    ap.add_argument("--w-att", type=float, nargs=2, default=[600.0, 600.0])
+    ap.add_argument("--w-vel", type=float, nargs=2, default=[15.0, 40.0])
+    ap.add_argument("--w-rate", type=float, nargs=2, default=[8.0, 8.0])
+    ap.add_argument("--w-force", type=float, default=1e-3)
+    ap.add_argument("--view", action="store_true")
+    ap.add_argument("--gif", default="")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args()
+
+    import mujoco
+
+    z0 = 0.28 if args.z_target is None else args.z_target
+    path = build(z0, False, free=True, friction=1.2)
+    m = mujoco.MjModel.from_xml_path(path)
+    d = mujoco.MjData(m)
+    for ai in range(m.nu):
+        m.actuator_gainprm[ai, 0] = 1.0
+        m.actuator_biasprm[ai, :] = 0.0
+        m.actuator_ctrlrange[ai] = [-80.0, 80.0]
+    for gi in range(m.ngeom):
+        if m.geom_type[gi] == mujoco.mjtGeom.mjGEOM_PLANE:
+            m.geom_solref[gi] = [0.002, 1.0]
+    d.qpos[0:3] = [0, 0, z0]
+    d.qpos[3:7] = [1, 0, 0, 0]
+    mujoco.mj_forward(m, d)
+    dt = float(m.opt.timestep)
+
+    legs = {L: LegIK(m, d, L) for L in LEGS}
+    site_ids = [i for i in range(m.nsite)
+                if "closure" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SITE, i) or "")]
+    for _ in range(len(LEGS)):
+        best = None
+        for L in LEGS:
+            if legs[L].site is not None:
+                continue
+            for si in site_ids:
+                dd = np.linalg.norm(d.site_xpos[si] - legs[L].hip)
+                if best is None or dd < best[0]:
+                    best = (dd, L, si)
+        if best is None:
+            break
+        _, L, si = best
+        legs[L].site = si
+        site_ids.remove(si)
+
+    jid_hip = {}
+    for L in LEGS:
+        jid_hip[L] = (mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{L}_thigh_rear_joint"),
+                      mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{L}_thigh_front_joint"))
+
+    def hip_now(L):
+        """LegIK.hip 是初始化时的世界坐标，机身移动后必须刷新，
+        否则 foot()/ik() 的参考系会漂走"""
+        a, b = jid_hip[L]
+        h = 0.5 * (d.xanchor[a] + d.xanchor[b])
+        legs[L].hip = h
+        return h
+
+    def act(L, k):
+        return LEGS.index(L) * 2 + (0 if k == "rear" else 1)
+
+    q_stand = {}
+    for L in LEGS:
+        legs[L].last = None
+        q_stand[L] = legs[L].ik(np.array([0.0, -z0]), np.zeros(2))
+        d.qpos[legs[L].adr[0]] = q_stand[L][0]
+        d.qpos[legs[L].adr[1]] = q_stand[L][1]
+    mujoco.mj_forward(m, d)
+
+    for _ in range(600):
+        for L in LEGS:
+            for k, ref in (("rear", q_stand[L][0]), ("front", q_stand[L][1])):
+                ai, jid = act(L, k), m.actuator_trnid[act(L, k), 0]
+                d.ctrl[ai] = 40.0 * (ref - d.qpos[m.jnt_qposadr[jid]]) \
+                             - 2.0 * d.qvel[m.jnt_dofadr[jid]]
+        mujoco.mj_step(m, d)
+
+    def foot_jac(L):
+        leg = legs[L]
+        q1, q2 = d.qpos[leg.adr[0]], d.qpos[leg.adr[1]]
+        f0 = leg.foot(q1, q2)
+        J = np.zeros((2, 2))
+        for i in range(2):
+            dq = np.zeros(2)
+            dq[i] = 1e-4
+            f1 = leg.foot(q1 + dq[0], q2 + dq[1])
+            if f0 is None or f1 is None:
+                return np.eye(2)
+            J[:, i] = (f1[1:3] - f0[1:3]) / 1e-4
+        return J
+
+    mass, com, I = composite_inertia(m, d)
+    feet = np.array([d.site_xpos[legs[L].site] for L in LEGS])
+    srb = SRB(mass, com, I, feet, g=G)
+    z_ref = args.z_target if args.z_target is not None else float(d.qpos[2])
+    foot_z0 = np.array([d.site_xpos[legs[L].site][2] for L in LEGS])
+    z_ground = float(foot_z0.mean())
+    x_ref0 = np.array([0.0, z_ref, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], float)
+
+    mpc = SRBMPC(N=args.horizon, dt=1.0 / args.mpc_hz,
+                 q_pos=tuple(args.w_pos), q_att=tuple(args.w_att),
+                 q_vel=tuple(args.w_vel), q_rate=tuple(args.w_rate),
+                 r_force=args.w_force, mu=args.mu,
+                 fz_min=args.fz_min, fz_max=args.fz_max,
+                 mass=mass, g=G, n_feet=len(LEGS))
+    mpc.build(srb, x_ref0)
+
+    if args.gait == "walk":
+        PHASE0 = PHASE_WALK
+        T = 1.2 if args.cycle is None else args.cycle
+        duty = 0.75 if args.duty is None else args.duty
+    else:
+        PHASE0 = PHASE_TROT
+        T = 0.7 if args.cycle is None else args.cycle
+        duty = 0.6 if args.duty is None else args.duty
+    T_st = duty * T
+    T_sw = (1.0 - duty) * T
+
+    def phase_of(L, tt):
+        return (tt / T + PHASE0[L]) % 1.0
+
+    def stance_of(L, tt):
+        return phase_of(L, tt) < duty
+
+    print(f"{args.gait}: 周期 {T:.2f}s 支撑 {duty*100:.0f}% / 摆动 {T_sw*1000:.0f}ms  "
+          f"抬腿 {args.lift*1000:.0f}mm  v_cmd={args.v_cmd} m/s")
+    print(f"MPC: N={args.horizon} dt={1000/args.mpc_hz:.0f}ms  视野 "
+          f"{args.horizon/args.mpc_hz:.2f}s  z_ref={z_ref:.4f}")
+
+    decim = max(1, int(round(1.0 / (args.mpc_hz * dt))))
+    viewer = None
+    renderer = cam = None
+    frames = []
+    if args.view:
+        import mujoco.viewer as mjv
+        viewer = mjv.launch_passive(m, d)
+    if args.gif:
+        renderer = mujoco.Renderer(m, height=480, width=640)
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.azimuth = 125.0
+        cam.elevation = -14.0
+        cam.distance = 1.6
+        cam.lookat[:] = [0.0, 0.0, 0.25]
+
+    swing_dbg = {}
+    prev_stance = {L: stance_of(L, 0.0) for L in LEGS}
+    p0 = {L: None for L in LEGS}          # 离地点
+    p1 = {L: None for L in LEGS}          # 落地点
+    t_td = {L: -1.0 for L in LEGS}        # 落地后经过的时间
+    f = np.zeros((len(LEGS), 2))
+    f[:, 1] = mpc.fz_nom
+
+    n_steps = int(round(args.duration / dt))
+    z_h, y_h, rp_h = [], [], []
+    cmd_h, solve_ms, iters, n_bad = [], [], [], 0
+    t = 0.0
+    fallen = False
+    t_wall0 = time.perf_counter()
+
+    for step in range(n_steps):
+        w, xq, yq, zq = d.qpos[3:7]
+        roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
+        pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
+
+        # ---------- MPC：horizon 内的接触时序 ----------
+        if step % decim == 0:
+            sched = np.zeros((args.horizon, len(LEGS)), bool)
+            for k in range(args.horizon):
+                tk = t + k / args.mpc_hz
+                for i, L in enumerate(LEGS):
+                    sched[k, i] = stance_of(L, tk)
+            x0 = np.array([d.qpos[1], d.qpos[2], roll, pitch,
+                           d.qvel[1], d.qvel[2], d.qvel[3], d.qvel[4]])
+            xref = np.zeros((args.horizon + 1, 8))
+            for k in range(args.horizon + 1):
+                tk = t + k / args.mpc_hz
+                tilt = 0.0
+                for L in LEGS:
+                    if not stance_of(L, tk):
+                        tilt = -args.sway if L in ("FL", "RL") else args.sway
+                xref[k] = [d.qpos[1] + args.v_cmd * (k + 1) / args.mpc_hz,
+                           z_ref, 0.0, tilt, args.v_cmd, 0.0, 0.0, 0.0]
+            t0 = time.perf_counter()
+            u, info = mpc.solve(x0, x_ref=xref, sched=sched)
+            solve_ms.append((time.perf_counter() - t0) * 1e3)
+            iters.append(info["iters"])
+            if not info.get("converged", True):
+                n_bad += 1
+            f_new = u.reshape(len(LEGS), 2)
+            srb.set_feet(np.array([d.site_xpos[legs[L].site] for L in LEGS]))
+
+        for L in LEGS:
+            hip_now(L)
+
+        # ---------- 相位推进 + 落地/离地事件 ----------
+        for i, L in enumerate(LEGS):
+            st = stance_of(L, t)
+            if prev_stance[L] and not st:            # 离地
+                p0[L] = d.site_xpos[legs[L].site].copy()
+                v = float(d.qvel[1])
+                p1[L] = np.array([hip_now(L)[0],
+                                  hip_now(L)[1] + v * T_st * 0.5
+                                  + args.k_raibert * (v - args.v_cmd),
+                                  z_ground])
+                t_td[L] = -1.0
+            elif (not prev_stance[L]) and st:        # 落地
+                t_td[L] = 0.0
+            if t_td[L] >= 0:
+                t_td[L] += dt
+            prev_stance[L] = st
+
+        # ---------- 出力 ----------
+        for i, L in enumerate(LEGS):
+            st = stance_of(L, t)
+            if st:
+                blend = 1.0
+                if 0.0 <= t_td[L] < args.land_ramp:
+                    blend = t_td[L] / args.land_ramp
+                ff = f_new[i] * blend
+                J = foot_jac(L)
+                tau = J.T @ ff
+                for j, k in enumerate(("rear", "front")):
+                    val = -tau[j] * args.force_gain
+                    d.ctrl[act(L, k)] = float(np.clip(val, -args.tau_max, args.tau_max))
+            else:
+                if p0[L] is None:      # 启动瞬间就处在摆动相：在这里补记离地点
+                    p0[L] = d.site_xpos[legs[L].site].copy()
+                    v = float(d.qvel[1])
+                    hp = hip_now(L)
+                    p1[L] = np.array([hp[0], hp[1] + v * T_st * 0.5
+                                      + args.k_raibert * (v - args.v_cmd), z_ground])
+                u_ph = (phase_of(L, t) - duty) / (1.0 - duty)
+                u_ph = min(max(u_ph, 0.0), 1.0)
+                s = 10 * u_ph ** 3 - 15 * u_ph ** 4 + 6 * u_ph ** 5
+                a, b = p0[L], p1[L]
+                p = a + (b - a) * s
+                p[2] = (1 - s) * a[2] + s * z_ground + args.lift * np.sin(np.pi * u_ph) ** 2
+                swing_dbg[L] = (float(p[1]), float(p[2]), float(u_ph))
+                hip = legs[L].hip
+                qref = legs[L].ik(np.array([p[1] - hip[1], p[2] - hip[2]]),
+                                  q_stand[L])
+                for j, k in enumerate(("rear", "front")):
+                    jid = act(L, k)
+                    qq = d.qpos[m.jnt_qposadr[m.actuator_trnid[jid, 0]]]
+                    dq = d.qvel[m.jnt_dofadr[m.actuator_trnid[jid, 0]]]
+                    d.ctrl[jid] = float(np.clip(
+                        args.kp_swing * (qref[j] - qq) - args.kd_swing * dq,
+                        -args.tau_max, args.tau_max))
+
+        mujoco.mj_step(m, d)
+        z_h.append(float(d.qpos[2]))
+        y_h.append(float(d.qpos[1]))
+        rp_h.append((float(roll), float(pitch)))
+        cmd_h.append(float(f_new[:, 1].sum()))
+        t += dt
+
+        if renderer is not None and step % 20 == 0:
+            renderer.update_scene(d, camera=cam)
+            frames.append(renderer.render().copy())
+        if viewer is not None and step % 10 == 0:
+            viewer.sync()
+            if not viewer.is_running():
+                break
+        if (d.qpos[2] < 0.15) or abs(roll) > np.radians(60) or abs(pitch) > np.radians(60):
+            fallen = True
+            print(f"  !! 翻倒 t={t:.2f}s z={d.qpos[2]:.3f} roll={np.degrees(roll):.0f}°")
+            break
+        if args.verbose and step % 25 == 0:
+            print(f"  t={t:5.2f} v={d.qvel[1]:+.2f} " +
+                  " ".join(f"{L}:{'S' if stance_of(L,t) else 'w'}"
+                           f"({d.site_xpos[legs[L].site][1]:+.2f},"
+                           f"{d.site_xpos[legs[L].site][2]:.3f})" for L in LEGS) +
+                  f" fy={np.round(f_new[:,0],1)} fz={np.round(f_new[:,1],1)}" +
+                  " | " + " ".join(f"{L}->({v[0]:+.2f},{v[1]:.3f})u={v[2]:.2f}"
+                                    for L, v in swing_dbg.items()))
+        if step % int(round(0.5 / dt)) == 0:
+            print(f"  t={t:5.2f}s y={d.qpos[1]:+.3f} z={d.qpos[2]:.3f} "
+                  f"v={d.qvel[1]:+.2f} roll={np.degrees(roll):+5.1f}° "
+                  f"pitch={np.degrees(pitch):+5.1f}° ΣFz={f_new[:,1].sum():5.1f}")
+
+    z = np.array(z_h); y = np.array(y_h); rp = np.array(rp_h)
+    n_tail = min(len(z), int(2.0 / dt))
+    print("\n=== 结果 ===")
+    print(f"前进 {y[-1]-y[0]:+.3f} m   平均速度 {(y[-1]-y[0])/max(t,1e-6):+.3f} m/s")
+    print(f"高度 {z.min():.3f}~{z.max():.3f} m（末段均值 {z[-n_tail:].mean():.3f}，"
+          f"目标 {z_ref:.3f}）")
+    print(f"姿态 |roll|max {np.degrees(np.abs(rp[:,0]).max()):.1f}°  "
+          f"|pitch|max {np.degrees(np.abs(rp[:,1]).max()):.1f}°")
+    print(f"QP 平均 {np.mean(solve_ms):.2f} ms，{np.mean(iters):.1f} 次迭代，"
+          f"未收敛 {n_bad}/{len(iters)}")
+    print(f"实时率 {(time.perf_counter()-t_wall0)/max(t,1e-6):.2f}×")
+    print("判定：", "翻倒 ❌" if fallen else "未翻倒 ✅")
+    if frames:
+        from PIL import Image
+        imgs = [Image.fromarray(fr) for fr in frames]
+        imgs[0].save(args.gif, save_all=True, append_images=imgs[1:], duration=40, loop=0)
+        print(f"GIF: {args.gif}")
+
+
+if __name__ == "__main__":
+    main()

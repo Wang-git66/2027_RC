@@ -183,6 +183,7 @@ class SRBMPC:
         self.nu = 2 * self.n_feet
         self._built = None
         self._cache = {}
+        self.r = None          # (n_feet,3) 足端相对质心，用于算"力平衡标称力"
 
     # -------------------------------------------------- 建模
     def build(self, srb, x_ref):
@@ -212,6 +213,7 @@ class SRBMPC:
         H = Su.T @ Qbar @ Su + np.kron(np.eye(N), R)
         H = 0.5 * (H + H.T)
         Xref = np.tile(np.asarray(x_ref, float), N + 1)
+        self.r = np.array(srb.r, float)
         self._built = dict(Ad=Ad, Bd=Bd, cd=cd, Sx=Sx, Su=Su, Sc=Sc, H=H,
                            Qbar=Qbar, Xref=Xref, N=N, nu=nu, P=P)
         self._cache.clear()
@@ -219,6 +221,39 @@ class SRBMPC:
 
     def ready(self):
         return self._built is not None
+
+    def set_feet(self, r):
+        """更新足端相对位置（机身/腿一动，力臂就变）"""
+        self.r = np.array(r, float)
+
+    def _nominal(self, stance):
+        """力平衡的标称支撑力：Σfy=0, Σfz=mg, ΣM=0 的最小范数解
+
+        均分力在 3 足支撑时是"不平衡"的（左右/前后会差出一对力矩），
+        用均分当作 R 的中心会把 QP 往错误的方向拉，也会让迭代次数暴涨。"""
+        ns = len(stance)
+        if ns == 0:
+            return np.zeros(0)
+        mg = self.mass * self.g
+        A = np.zeros((4, 2 * ns))
+        for j, i in enumerate(stance):
+            rx, ry, rz = self.r[i]
+            A[0, 2 * j] = 1.0
+            A[1, 2 * j + 1] = 1.0
+            A[2, 2 * j] = -rz
+            A[2, 2 * j + 1] = ry
+            A[3, 2 * j + 1] = -rx
+        b = np.array([0.0, mg, 0.0, 0.0])
+        try:
+            f = A.T @ np.linalg.solve(A @ A.T + 1e-9 * np.eye(4), b)
+        except np.linalg.LinAlgError:
+            f = np.tile([0.0, mg / ns], ns)
+        # 夹到可行域（三足支撑时"弱侧脚"的最小范数解可能 < fz_min 甚至为负）
+        fz = np.clip(f[1::2], self.fz_min, self.fz_max)
+        fy = np.clip(f[0::2], -self.mu * fz, self.mu * fz)
+        f = np.empty_like(f)
+        f[0::2], f[1::2] = fy, fz
+        return f
 
     # -------------------------------------------------- 接触时序 -> 变量索引
     def _index(self, sched):
@@ -232,13 +267,8 @@ class SRBMPC:
             for i in stance:
                 cols.extend([k * nu + 2 * i, k * nu + 2 * i + 1])
         cols = np.asarray(cols, int)
-        nom = np.zeros(len(cols))
-        for k in range(N):
-            stance = per_step[k]
-            ns = max(len(stance), 1)
-            base = sum(2 * len(per_step[j]) for j in range(k))
-            for j, i in enumerate(stance):
-                nom[base + 2 * j + 1] = self.mass * self.g / ns
+        nom = np.concatenate([self._nominal(st) if st else np.zeros(0)
+                              for st in per_step]) if per_step else np.zeros(0)
         return cols, nom, per_step
 
     def _constraints(self, per_step):
