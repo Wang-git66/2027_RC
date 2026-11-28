@@ -20,6 +20,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from leg_trot import LEGS, build, LegIK  # noqa: E402
+from qp_alloc import solve as qp_alloc  # noqa: E402
 
 PHASE = {"FL": 0.0, "RR": 0.0, "FR": 0.5, "RL": 0.5}
 
@@ -130,29 +131,11 @@ def main():
         idx = [i for i, L in enumerate(LEGS) if L in stance]
         if not idx:
             return {}
-        A = np.zeros((4, 2 * len(idx)))
-        for j, i in enumerate(idx):
-            L = LEGS[i]
-            r = d.site_xpos[legs[L].site] - d.qpos[0:3]
-            A[0, 2 * j] = 1.0
-            A[1, 2 * j + 1] = 1.0
-            A[2, 2 * j] = -r[2]
-            A[2, 2 * j + 1] = r[1]
-            A[3, 2 * j + 1] = -r[0]
-        b = np.array([Fy, Fz, Mx, My])
-        f = np.linalg.lstsq(A, b, rcond=None)[0]
-        for _ in range(6):
-            for j in range(len(idx)):
-                fz = max(args.fz_min, min(args.fz_max, f[2 * j + 1]))
-                fy = max(-args.mu * fz, min(args.mu * fz, f[2 * j]))
-                f[2 * j], f[2 * j + 1] = fy, fz
-            # 归一化总 Fz：总量必须满足竖直需求
-            tot = sum(max(f[2 * j + 1], args.fz_min) for j in range(len(idx)))
-            if tot > 1e-6:
-                scale = Fz / tot
-                for j in range(len(idx)):
-                    f[2 * j + 1] = min(max(f[2 * j + 1] * scale, args.fz_min), args.fz_max)
-        return {LEGS[i]: f[2 * j:2 * j + 2] for j, i in enumerate(idx)}
+        rel = np.array([d.site_xpos[legs[LEGS[i]].site] - d.qpos[0:3] for i in idx])
+        F = qp_alloc(rel, [Fy, Fz, Mx, My],
+                     mu=args.mu, fz_min=args.fz_min, fz_max=args.fz_max,
+                     fz_sum=Fz, iters=250)
+        return {LEGS[i]: F[j] for j, i in enumerate(idx)}
 
     def swing_target(L, tu, p0, p1):
         s = 10 * tu**3 - 15 * tu**4 + 6 * tu**5
