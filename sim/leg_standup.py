@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--lie-time", type=float, default=1.0, help="趴卧保持时间")
     ap.add_argument("--stand-time", type=float, default=3.0, help="起身用时")
     ap.add_argument("--hold-time", type=float, default=1.5, help="站好后保持")
+    ap.add_argument("--end-hold", type=float, default=3.0, help="站起来后静立多久")
     ap.add_argument("--no-drift", action="store_true", default=True,
                     help="站起时锁住水平位置（原定不动）")
     ap.add_argument("--view", action="store_true")
@@ -130,7 +131,7 @@ def main():
     k = 0
     z_hist = []
     print(f"蹲下 {args.lie_time:.1f}s -> 趴卧 {args.hold_time:.1f}s -> 起身 {args.stand_time:.1f}s")
-    total = args.hold_time + args.stand_time
+    total = args.hold_time + args.stand_time + args.end_hold
 
     while t < total:
         if t < args.hold_time:
@@ -138,7 +139,7 @@ def main():
             stage = "蹲着"
         else:
             u = smooth((t - args.hold_time) / max(args.stand_time, 1e-3))
-            stage = "起身"
+            stage = "起身" if t < args.hold_time + args.stand_time else "站立"
 
         for L in LEGS:
             q = (1 - u) * q_lie[L] + u * q_stand[L]
