@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--fz-max", type=float, default=120.0)
     ap.add_argument("--mu", type=float, default=0.6)
     ap.add_argument("--alloc", default="prop", choices=["prop", "qp"], help="力分配方式")
+    ap.add_argument("--tau-max", type=float, default=25.0, help="单腿力矩上限（用于可行性校验）")
     ap.add_argument("--duration", type=float, default=8.0)
     ap.add_argument("--push-force", type=float, default=0.0, help="阶跃扰动力 N（沿 +y）")
     ap.add_argument("--push-torque", type=float, default=0.0, help="阶跃扰动力矩 N·m（绕 x，roll）")
@@ -233,11 +234,26 @@ def main():
         My_d = -(args.kp_att * pitch + args.kd_att * d.qvel[4]) * mt
 
         F = allocate(Fy_d, Fz_d, Mx_d, My_d)
+        # 可行性校验：某腿力矩超限就按比例缩小该腿的力，把缺口补到其他腿
+        taus = {}
         for i, L in enumerate(LEGS):
             J = foot_jac(L)
-            tau = J.T @ F[i]        # 足端力 -> 关节力矩
-            d.ctrl[act(L, "rear")] = np.clip(-tau[0], -60, 60)
-            d.ctrl[act(L, "front")] = np.clip(-tau[1], -60, 60)
+            taus[L] = J.T @ F[i]
+        for L in LEGS:
+            tmax = max(abs(taus[L][0]), abs(taus[L][1]))
+            if tmax > args.tau_max:
+                i = LEGS.index(L)
+                F[i] *= args.tau_max / tmax
+        # 补偿竖直力缺口
+        deficit = Fz_d - F[:, 1].sum()
+        if deficit > 0:
+            for i in range(4):
+                F[i, 1] += deficit / 4.0
+        for i, L in enumerate(LEGS):
+            J = foot_jac(L)
+            tau = J.T @ F[i]
+            d.ctrl[act(L, "rear")] = np.clip(-tau[0], -args.tau_max, args.tau_max)
+            d.ctrl[act(L, "front")] = np.clip(-tau[1], -args.tau_max, args.tau_max)
         tau_hist.append([d.ctrl[i] for i in range(8)])
 
         mujoco.mj_step(m, d)

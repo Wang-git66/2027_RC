@@ -132,10 +132,23 @@ def main():
         if not idx:
             return {}
         rel = np.array([d.site_xpos[legs[LEGS[i]].site] - d.qpos[0:3] for i in idx])
-        F = qp_alloc(rel, [Fy, Fz, Mx, My],
-                     mu=args.mu, fz_min=args.fz_min, fz_max=args.fz_max,
-                     fz_sum=Fz, iters=250)
-        return {LEGS[i]: F[j] for j, i in enumerate(idx)}
+        n = len(idx)
+        A = np.zeros((4, 2 * n))
+        for j in range(n):
+            rx, ry, rz = rel[j]
+            A[0, 2 * j] = 1.0
+            A[1, 2 * j + 1] = 1.0
+            A[2, 2 * j] = -rz
+            A[2, 2 * j + 1] = ry
+            A[3, 2 * j + 1] = -rx
+        b = np.array([Fy, Fz, Mx, My])
+        f = np.linalg.lstsq(A, b, rcond=None)[0]
+        for _ in range(3):
+            for j in range(n):
+                fz = max(args.fz_min, min(args.fz_max, f[2 * j + 1]))
+                fy = max(-args.mu * fz, min(args.mu * fz, f[2 * j]))
+                f[2 * j], f[2 * j + 1] = fy, fz
+        return {LEGS[i]: f[2 * j:2 * j + 2] for j, i in enumerate(idx)}
 
     def swing_target(L, tu, p0, p1):
         s = 10 * tu**3 - 15 * tu**4 + 6 * tu**5
