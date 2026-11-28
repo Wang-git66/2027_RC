@@ -174,6 +174,7 @@ def main():
     ap.add_argument("--amp", type=float, default=0.7)
     ap.add_argument("--v-base", type=float, default=0.20)
     ap.add_argument("--step-height", type=float, default=0.08)
+    ap.add_argument("--reverse", action="store_true", help="步态方向取反")
     ap.add_argument("--rotate-deg", type=float, default=270.0)
     ap.add_argument("--rotate-sign", type=int, default=-1)
     ap.add_argument("--pretuck-scale", type=float, default=1.15)
@@ -219,6 +220,8 @@ def main():
     dy, dz = ty0.copy(), tz0.copy() - K
     ty = c * dy - s * dz
     tz = K + (s * dy + c * dz)
+    if args.reverse:
+        ty = -ty
 
     path = build(args.base_z, args.stand, free=args.free, friction=args.friction)
     m = mujoco.MjModel.from_xml_path(path)
