@@ -131,6 +131,7 @@ def main():
     t = 0.0
     k = 0
     cmd_hist, z_hist = [], []
+    z_final = None
     print(f"录制：蹲着 {args.hold_time:.1f}s -> 站起 {args.stand_time:.1f}s -> 站定 {args.end_hold:.1f}s")
 
     while t < total:
@@ -151,6 +152,12 @@ def main():
         mujoco.mj_step(m, d)
         d.qpos[0], d.qpos[1] = x0, y0
         d.qvel[0] = d.qvel[1] = 0.0
+        if stage == "站立":
+            # 站定后彻底锁死：高度钉住、速度清零
+            if z_final is None:
+                z_final = float(d.qpos[2])
+            d.qpos[2] = z_final
+            d.qvel[:] = 0.0
         cmd_hist.append([qf[L][0] for L in LEGS] + [qf[L][1] for L in LEGS])
         z_hist.append(float(d.qpos[2]))
         t += dt
