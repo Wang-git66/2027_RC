@@ -33,7 +33,9 @@ PHASE_TROT = {"FL": 0.0, "RR": 0.0, "FR": 0.5, "RL": 0.5}
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--z-target", type=float, default=None)
-    ap.add_argument("--duration", type=float, default=8.0)
+    ap.add_argument("--duration", type=float, default=60.0)
+    ap.add_argument("--distance", type=float, default=1.0,
+                    help="走到这个距离就自动减速停下（0=按 duration 跑满）")
     ap.add_argument("--v-cmd", type=float, default=-0.12,
                     help="期望速度 m/s。注意：本模型前腿 FL/FR 在 y=-0.235，"
                          "车头朝 -y —— 负值才是朝车头方向前进（正值是倒着走）")
@@ -289,7 +291,7 @@ def main():
         import mujoco.viewer as mjv
         viewer = mjv.launch_passive(m, d)
     if args.gif:
-        renderer = mujoco.Renderer(m, height=480, width=640)
+        renderer = mujoco.Renderer(m, height=360, width=480)
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         cam.azimuth = 125.0
@@ -319,6 +321,8 @@ def main():
     f = np.zeros((len(LEGS), 2))
     f[:, 1] = mpc.fz_nom
 
+    y0 = float(d.qpos[1])
+    arrived_at = None
     n_steps = int(round(args.duration / dt))
     z_h, y_h, rp_h, x_h = [], [], [], []
     cmd_h, solve_ms, iters, n_bad = [], [], [], 0
@@ -366,6 +370,16 @@ def main():
                                    -0.10, 0.10))
             z_trim = float(np.clip(z_trim + args.ki_z * (z_ref - float(d.qpos[2])) * dt,
                                    -0.03, 0.03))
+        # 到点自动减速停下
+        if arrived_at is None and args.distance > 0 and t_gait > 0.5 \
+                and abs(float(d.qpos[1]) - y0) >= args.distance:
+            arrived_at = t
+            print(f"  到达 {args.distance:.2f} m（t={t:.2f}s），开始减速")
+        if arrived_at is not None:
+            k_dec = max(0.0, 1.0 - (t - arrived_at) / 0.8)
+            vr *= k_dec
+            if t > arrived_at + 1.6:
+                break
         v_eff = (args.v_cmd + v_trim) * vr
         # 力增益随“腿是否在动”调度：静止 0.92，走起来升到 1.25
         fg = args.force_gain_static + (args.force_gain - args.force_gain_static) * vr
@@ -581,7 +595,7 @@ def main():
             t_gait_end = max(t_gait_end, t_gait)
         t += dt
 
-        if renderer is not None and step % 20 == 0:
+        if renderer is not None and step % 40 == 0:
             cam.lookat[:] = [d.qpos[0], d.qpos[1], 0.25]   # 相机跟随机身
             renderer.update_scene(d, camera=cam)
             frames.append(renderer.render().copy())

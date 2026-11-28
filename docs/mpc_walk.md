@@ -1078,3 +1078,30 @@ cycle 0.8 / duty 0.90 / lift 40mm / tuck 0.04 / cock 0.02 / v_cmd 0.15
 所以同一个参数下前进/后退的 roll 不一样。目前两个方向都能走，只是最优速度点不同。
 
 ![forward](out/forward_walk.gif)
+
+---
+
+# 第 21 轮：走一米就停
+
+新增 `--distance`：走到指定距离后自动减速停下（0 = 按 `--duration` 跑满）。
+
+```python
+if 位移 >= distance:  arrived_at = t
+if arrived_at:  vr *= max(0, 1 - (t - arrived_at)/0.8)   # 0.8s 减速
+                if t > arrived_at + 1.6: break
+```
+
+默认 `--distance 1.0`，实测：
+
+```
+到达 1.00 m（t=12.30 s），开始减速
+位移 -1.070 m（负=朝车头方向），平均速度 -0.077 m/s
+末段 z 0.293，roll 2.8°，pitch 2.1°，判定 ✅
+```
+
+含趴卧起身共约 14 s。整个演示（`python3 sim/leg_mpc_trot.py`）就是：
+趴着 1 s → 蹲 → 起身 2 s → 站定 → 走 1 m（12 s）→ 减速停下。
+
+顺带把录像调小：480×360、12.5 fps（原来 640×480/25fps，14 s 要 22 MB，现在 6 MB）。
+
+![1m](out/walk_1m.gif)
