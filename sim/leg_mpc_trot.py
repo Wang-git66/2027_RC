@@ -38,7 +38,7 @@ def main():
                     help="期望前进速度 m/s（实测 0.05~0.33 m/s 都能走）")
     ap.add_argument("--gait", default="trot", choices=["walk", "trot"])
     ap.add_argument("--cycle", type=float, default=None,
-                    help="步态周期 s（默认 walk 1.2 / trot 0.6；0.5 时摆动只有 75ms，看起来卡顿）")
+                    help="步态周期 s（默认 walk 1.2 / trot 0.5；实测 0.55~0.6 反而 roll 变大）")
     ap.add_argument("--duty", type=float, default=None,
                     help="支撑相占比（默认 walk 0.75 / trot 0.85：0.85 时腾空 5%%、roll 3°，"
                          "0.75 时腾空 10%%、roll 9°）")
@@ -56,8 +56,8 @@ def main():
                          "需要升到 --force-gain")
     ap.add_argument("--sway", type=float, default=0.0,
                     help="固定侧倾角 rad（旧做法；0=按抬腿腿自动算重心偏移）")
-    ap.add_argument("--sway-gain", type=float, default=0.20,
-                    help="抬腿时质心朝对侧挪多少（乘以该腿的足端坐标）")
+    ap.add_argument("--sway-gain", type=float, default=0.0,
+                    help="抬腿时质心朝对侧挪多少（trot 两腿抵消，默认 0；仅 crawl 实验用）")
     ap.add_argument("--sway-tau", type=float, default=0.25,
                     help="sway 目标低通时间常数 s（换腿时抹平参考跳变）")
     ap.add_argument("--k-raibert", type=float, default=0.08)
@@ -239,7 +239,7 @@ def main():
         duty = 0.75 if args.duty is None else args.duty
     else:
         PHASE0 = PHASE_TROT
-        T = 0.6 if args.cycle is None else args.cycle
+        T = 0.5 if args.cycle is None else args.cycle
         duty = 0.85 if args.duty is None else args.duty
     T_st = duty * T
     T_sw = (1.0 - duty) * T
@@ -288,6 +288,12 @@ def main():
     v_trim, z_trim = 0.0, 0.0
     sway_tilt, sway_dy = 0.0, 0.0              # 慢积分：补 MPC 没有积分造成的稳态误差
     t_contact = {L: -1.0 for L in LEGS}     # 真正踩到地的时刻
+    # 支撑脚滑动统计：世界系下足端每步位移（理想应≈0）
+    slip_acc = {L: 0.0 for L in LEGS}
+    slip_hist = []
+    step_disp = []                          # 每次落脚到离地的净位移（正=向前）
+    prev_foot = {L: d.site_xpos[legs[L].site].copy() for L in LEGS}
+    td_foot = {L: None for L in LEGS}
     last_contact = {L: False for L in LEGS}
     p0 = {L: None for L in LEGS}          # 离地点
     p1 = {L: None for L in LEGS}          # 落地点
@@ -299,6 +305,8 @@ def main():
     z_h, y_h, rp_h, x_h = [], [], [], []
     cmd_h, solve_ms, iters, n_bad = [], [], [], 0
     gz_h = []
+    v_hist = []
+    t_gait_end = 0.0
     t = 0.0
     fallen = False
     t_wall0 = time.perf_counter()
@@ -367,14 +375,21 @@ def main():
             # （第 2 轮算过裕度 0.3mm），必须用参考把质心挪进三角形才有裕度。
             #   x 方向 -> 绕 y 轴倾（pitch 状态）；y 方向 -> 直接挪参考位置
             # 换腿瞬间目标会跳，先用一阶低通把 sway 目标抹平
-            tilt_t, dy_t = 0.0, 0.0
+            tilt_t, dy_t, nsw = 0.0, 0.0, 0
             for i, L in enumerate(LEGS):
                 if not stance_of(L, t_gait):
+                    # 注意：trot 是两条对角腿同时摆，必须"取平均"而不是"最后一条覆盖"，
+                    # 否则对角线两条腿的贡献（±rx、±ry）会互相抵消不掉，
+                    # 参考里凭空多出 6° 侧倾 + 4.7cm 纵向偏移（看起来像一直在滑）
                     rx, ry = float(mpc.r[i][0]), float(mpc.r[i][1])
-                    tilt_t = -args.sway_gain * rx / max(z_eff, 1e-3)
-                    dy_t = -args.sway_gain * ry
+                    tilt_t += -args.sway_gain * rx / max(z_eff, 1e-3)
+                    dy_t += -args.sway_gain * ry
                     if args.sway > 0:
-                        tilt_t = -args.sway if L in ("FL", "RL") else args.sway
+                        tilt_t += (-args.sway if L in ("FL", "RL") else args.sway)
+                    nsw += 1
+            if nsw:
+                tilt_t /= nsw
+                dy_t /= nsw
             alpha = min(1.0, dt / max(args.sway_tau, 1e-3))
             sway_tilt += alpha * (tilt_t - sway_tilt)
             sway_dy += alpha * (dy_t - sway_dy)
@@ -400,6 +415,12 @@ def main():
         for i, L in enumerate(LEGS):
             st = stance_of(L, t_gait)
             if prev_stance[L] and not st:            # 离地
+                if td_foot[L] is not None:
+                    slip_hist.append(slip_acc[L])
+                    step_disp.append(float(d.site_xpos[legs[L].site][1]
+                                           - td_foot[L][1]))
+                    td_foot[L] = None
+                slip_acc[L] = 0.0
                 p0[L] = d.site_xpos[legs[L].site].copy()
                 v = float(d.qvel[1])
                 v_ref = v + args.raibert_cmd * (v_eff - v)
@@ -410,6 +431,7 @@ def main():
                 t_td[L] = -1.0
             elif (not prev_stance[L]) and st:        # 落地
                 t_td[L] = 0.0
+                td_foot[L] = d.site_xpos[legs[L].site].copy()
             if t_td[L] >= 0:
                 t_td[L] += dt
             prev_stance[L] = st
@@ -476,6 +498,14 @@ def main():
                         args.kp_swing * (qref[j] - qq) - args.kd_swing * dq,
                         -args.tau_max, args.tau_max))
 
+        for L in LEGS:
+            fp = d.site_xpos[legs[L].site]
+            zf = float(fp[2])
+            in_ct = zf <= z_ground + args.contact_tol * 0.5
+            if stance_of(L, t_gait) and in_ct and td_foot[L] is not None:
+                slip_acc[L] += float(np.linalg.norm(fp - prev_foot[L]))
+            prev_foot[L] = fp.copy()
+
         mujoco.mj_step(m, d)
         z_h.append(float(d.qpos[2]))
         y_h.append(float(d.qpos[1]))
@@ -483,6 +513,9 @@ def main():
         rp_h.append((float(roll), float(pitch)))
         cmd_h.append(float(f_new[:, 1].sum()))
         gz_h.append(ground_fz())
+        if stance_of("FL", t_gait):        # 只在步态阶段统计
+            v_hist.append(float(d.qvel[1]))
+            t_gait_end = max(t_gait_end, t_gait)
         t += dt
 
         if renderer is not None and step % 20 == 0:
@@ -496,6 +529,12 @@ def main():
             fallen = True
             print(f"  !! 翻倒 t={t:.2f}s z={d.qpos[2]:.3f} roll={np.degrees(roll):.0f}°")
             break
+        if args.verbose and step % 10 == 0:
+            L0 = "FL"
+            print(f"    t={t:5.2f} FL{'S' if stance_of(L0,t_gait) else 'w'} "
+                  f"y={d.site_xpos[legs[L0].site][1]*1000:+7.1f}mm "
+                  f"z={d.site_xpos[legs[L0].site][2]*1000:+6.1f}mm "
+                  f"body_y={d.qpos[1]*1000:+7.1f}")
         if args.verbose and step % 25 == 0:
             print(f"  t={t:5.2f} v={d.qvel[1]:+.2f} vz={d.qvel[2]:+.2f} "
                   f"roll={np.degrees(roll):+5.1f} pitch={np.degrees(pitch):+5.1f} "
@@ -534,6 +573,16 @@ def main():
     fly = float(np.mean(gz < 5.0)) if len(gz) else 0.0
     print(f"地面反力：均值 {gz.mean():.1f} N，腾空占比 {fly*100:.1f}%"
           f"（指令均值 {np.mean(cmd_h):.1f} N）")
+    if t_gait_end > 0:
+        vv = np.array(v_hist)
+        back = float(np.mean(vv < -0.02)) if len(vv) else 0.0
+        print(f"纵向：迈步中倒退时间占比 {back*100:.1f}%（v<-0.02 m/s），"
+              f"速度 {vv.mean():+.3f} m/s")
+    if slip_hist:
+        sl = np.array(slip_hist) * 1000
+        sd = np.array(step_disp) * 1000
+        print(f"支撑脚滑动：每步 {sl.mean():.1f} mm（最大 {sl.max():.1f}）；"
+              f"落脚净位移 {sd.mean():+.1f} mm（正=向前）")
     print(f"实时率 {(time.perf_counter()-t_wall0)/max(t,1e-6):.2f}×")
     print("判定：", "翻倒 ❌" if fallen else "未翻倒 ✅")
     if frames:
