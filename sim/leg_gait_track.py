@@ -110,6 +110,15 @@ def main():
                     help="从落地姿态向前上方伸推到位用多少秒")
     ap.add_argument("--reach-z", type=float, default=-0.254,
                     help="伸推目标的足端高度（相对髋，默认 -0.254 = 离地 2 cm）")
+    ap.add_argument("--rotate-deg", type=float, default=270.0,
+                    help="把整个 D 形轨迹在平面内旋转（和真机一致，默认 270）")
+    ap.add_argument("--pretuck-scale", type=float, default=1.15,
+                    help="收腿幅度倍数（相对 config/pretuck.txt 的实测姿态）")
+    ap.add_argument("--home-time", type=float, default=3.0, help="回 home 用时")
+    ap.add_argument("--gif", default="", help="渲染成 GIF（给路径）")
+    ap.add_argument("--duration", type=float, default=0.0, help="仿真总时长（秒，0=不限）")
+    ap.add_argument("--pre-tuck-time", type=float, default=0.6, help="收腿用时")
+    ap.add_argument("--forward-time", type=float, default=0.8, help="前伸用时")
     ap.add_argument("--hold", type=float, default=0.0,
                     help="到位后保持多少秒再开始步态（默认 1 s）")
     args = ap.parse_args()
@@ -206,6 +215,15 @@ def main():
     # ---- 先确定分支：用 q=0 的构型 ----
     foot_of(0.0, 0.0)
 
+    # ---- 与真机一致的平面内旋转（绕支撑线中点 (0, kStandZ)）----
+    rot = -args.rotate_deg * np.pi / 180.0
+    cr, sr = np.cos(rot), np.sin(rot)
+    KSTAND = -0.274
+    dy0 = ty.copy()
+    dz0 = tz.copy() - KSTAND
+    ty = cr * dy0 - sr * dz0
+    tz = KSTAND + (sr * dy0 + cr * dz0)
+
     # ---- 对整个周期做逆解（用上一帧做初值，保证连续）----
     q = np.array([0.0, 0.0])
     Q = np.zeros((len(rows), 2))
@@ -294,67 +312,99 @@ def main():
         k = min(max(k, 0.0), 1.0)
         return k * k * (3 - 2 * k)
 
-    # 收腿姿态（用同一个逆解算）
-    q_tuck = ik(np.array([0.0, args.tuck_z]), np.zeros(2))
-    print(f"收腿姿态：q1={np.degrees(q_tuck[0]):+.1f}°  q2={np.degrees(q_tuck[1]):+.1f}°"
-          f"（足端相对髋 {args.tuck_z:.3f} m）")
+    def theta_to_foot(t1_deg, t2_deg):
+        """真机的关节角(deg) -> 足端坐标(y,z)，基于理想五连杆 L1=0.135 L2=0.260"""
+        L1, L2 = 0.135, 0.260
+        t1, t2 = np.radians(t1_deg), np.radians(t2_deg)
+        a = 0.5 * (t2 - t1)
+        eta = 0.5 * (t1 + t2)
+        r = L1 * np.cos(a) + np.sqrt(max(L2 * L2 - (L1 * np.sin(a)) ** 2, 0.0))
+        return np.array([r * np.cos(eta), r * np.sin(eta)])
 
-    S_now = float(step_len) if False else None
-    # 落点 = +S/2（S = v_base · T_stance）；伸推目标 = 落点 + 抬高
-    S_half = 0.5 * (args.v_base * 0.6 if args.v_base > 0 else 0.14 * 0.5 / 0.5) * 1.0
-    S_half = 0.5 * (args.v_base * 0.6) if args.v_base > 0 else 0.07
-    # 伸推目标 = 轨迹相位 0.90 的姿态（已经抬起、在落点上方），这样能和步态无缝接上
+    def load_pose(path, default):
+        try:
+            vals = [float(x) for x in open(path).read().split()[:2]]
+            return np.array(vals)
+        except Exception:
+            return np.array(default)
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    th_home = load_pose(os.path.join(repo, "config", "home.txt"), [-25.5, -162.6])
+    th_pre = load_pose(os.path.join(repo, "config", "pretuck.txt"), [-50.3, -188.3])
+    p_home = theta_to_foot(*th_home)
+    p_pre_raw = theta_to_foot(*th_pre)
+    p_pre = p_home + args.pretuck_scale * (p_pre_raw - p_home)
+
+    q0 = np.zeros(2)
+    q_home = ik(p_home, q0)
+    q_pre = ik(p_pre, q_home)
     idx_reach = int(0.90 * len(rows)) % len(rows)
     q_reach = Q[idx_reach]
+    period_wall = 1.0 / max(args.speed, 1e-6)
 
-    idx_pre = int(args.prepose_phase * len(rows)) % len(rows)
-    Qpre = Q[idx_pre]
-    period_wall = 1.0 / max(args.speed, 1e-6)   # 一个周期多少秒（wall time）
+    print(f"home   足端 ({p_home[0]:+.3f},{p_home[1]:+.3f})  q=({np.degrees(q_home[0]):+.1f}°,{np.degrees(q_home[1]):+.1f}°)")
+    print(f"收腿   足端 ({p_pre[0]:+.3f},{p_pre[1]:+.3f})  q=({np.degrees(q_pre[0]):+.1f}°,{np.degrees(q_pre[1]):+.1f}°)  x{args.pretuck_scale}")
+    print(f"前伸   相位0.90 q=({np.degrees(q_reach[0]):+.1f}°,{np.degrees(q_reach[1]):+.1f}°)")
 
     # ---------- 状态机 ----------
-    STATE = "TUCK"          # TUCK -> LAND -> PREPOSE -> HOLD -> GAIT
-    print("状态机启动：TUCK(收腿) -> SWINGIN(落地+前上方伸推，一条连续曲线) -> GAIT")
-    print(f"  伸推目标 = 轨迹相位 0.90 的姿态（落点上方），随后从该相位继续步态")
-    print(f"  收腿保持 {args.delay:.1f}s / 落地 {args.land_time:.1f}s / "
-          f"伸推 {args.reach_time:.1f}s / 保持 {args.hold:.1f}s / 周期 {period_wall:.1f}s")
+    STATE = "GOTO_HOME"
+    q_start = np.zeros(2)
+    print("状态机：GOTO_HOME -> PRE_TUCK(收腿) -> FORWARD(前伸) -> GAIT")
+    print(f"  home {args.home_time:.1f}s / 收腿 {args.pre_tuck_time:.1f}s / 前伸 {args.forward_time:.1f}s / 周期 {period_wall:.1f}s")
 
-    t_now = _time.monotonic()
+    renderer = None
+    frames = []
+    cam = None
+    if args.gif:
+        import mujoco as _mj
+        renderer = _mj.Renderer(m, height=480, width=640)
+        cam = _mj.MjvCamera()
+        cam.type = _mj.mjtCamera.mjCAMERA_FREE
+        cam.azimuth = 120.0
+        cam.elevation = -6.0
+        cam.distance = 0.75
+        cam.lookat[:] = [0.20, 0.12, 0.34]
+
+    t_virtual = 0.0
+    dt_sim = float(m.opt.timestep)
+    t_now = 0.0 if args.gif else _time.monotonic()
     t_state = t_now
     phase_now = 0.0
     k = 0
 
     while True:
-        t_now = _time.monotonic()
+        if args.gif:
+            t_now = t_virtual
+            t_virtual += dt_sim
+        else:
+            t_now = _time.monotonic()
+        if args.duration > 0 and t_now > args.duration:
+            break
+        el = t_now - t_state
 
-        if STATE == "TUCK":
-            q_cmd = q_tuck
-            if t_now - t_state >= args.delay:
-                STATE = "SWINGIN"; t_state = t_now
-                print(f"[状态] TUCK -> SWINGIN（收腿保持 {args.delay:.1f}s，开始连贯入位）")
+        if STATE == "GOTO_HOME":
+            u = smooth(el / max(args.home_time, 1e-3))
+            q_cmd = (1 - u) * q_start + u * q_home
+            if el >= args.home_time:
+                STATE = "PRE_TUCK"; t_state = t_now
+                print("[状态] GOTO_HOME -> PRE_TUCK（收腿）")
 
-        elif STATE == "SWINGIN":
-            # 收腿 -> 落地 -> 伸推：一条 Catmull-Rom 曲线，中间不停
-            T = max(args.land_time + args.reach_time, 1e-3)
-            u = (t_now - t_state) / T * 2.0          # 0..2，两段
-            # 关键：中间这个点用 "其余三条腿的姿态"（q=0），做到"跟随其他腿共同落地"
-            P = [q_tuck, np.zeros(2), q_reach]
-            seg = min(int(u), 1)
-            lu = min(max(u - seg, 0.0), 1.0)
-            p0 = P[seg]
-            p1 = P[seg + 1]
-            m0 = (P[seg + 1] - P[seg - 1]) / 2.0 if seg > 0 else (p1 - p0)
-            m1 = (P[seg + 2] - P[seg]) / 2.0 if seg + 2 < len(P) else (p1 - p0)
-            h00 = 2 * lu**3 - 3 * lu**2 + 1
-            h10 = lu**3 - 2 * lu**2 + lu
-            h01 = -2 * lu**3 + 3 * lu**2
-            h11 = lu**3 - lu**2
-            q_cmd = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
-            if u >= 2.0:
+        elif STATE == "PRE_TUCK":
+            u = smooth(el / max(args.pre_tuck_time, 1e-3))
+            q_cmd = (1 - u) * q_home + u * q_pre
+            if el >= args.pre_tuck_time:
+                STATE = "FORWARD"; t_state = t_now
+                print("[状态] PRE_TUCK -> FORWARD（前伸）")
+
+        elif STATE == "FORWARD":
+            u = smooth(el / max(args.forward_time, 1e-3))
+            q_cmd = (1 - u) * q_pre + u * q_reach
+            if el >= args.forward_time:
                 STATE = "GAIT"; t_state = t_now
-                print("[状态] SWINGIN -> GAIT（从相位 0.90 继续正常步态）")
+                print("[状态] FORWARD -> GAIT（进入步态，相位 0.90 起）")
 
         else:  # GAIT
-            phase_now = (0.90 + (t_now - t_state) / period_wall) % 1.0
+            phase_now = (0.90 + el / period_wall) % 1.0
             idx = int(phase_now * len(rows)) % len(rows)
             q_cmd = Q[idx]
 
@@ -372,11 +422,20 @@ def main():
             trail.append(d.site_xpos[foot_site].copy())
             for i, gid in enumerate(trail_ids):
                 m.geom_pos[gid] = trail[i] if i < len(trail) else [0, -5, 0]
+        if renderer is not None and k % 20 == 0:
+            renderer.update_scene(d, camera=cam)
+            frames.append(renderer.render().copy())
         if viewer is not None and k % 20 == 0:
             viewer.sync()
             if not viewer.is_running():
                 break
         k += 1
+
+    if renderer is not None and frames:
+        from PIL import Image
+        imgs = [Image.fromarray(f) for f in frames]
+        imgs[0].save(args.gif, save_all=True, append_images=imgs[1:], duration=40, loop=0)
+        print(f"GIF 已保存：{args.gif}（{len(imgs)} 帧）")
 
 
 if __name__ == "__main__":
