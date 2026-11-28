@@ -298,7 +298,8 @@ def main():
     step_disp = []                          # 每次落脚到离地的净位移（正=向前）
     prev_foot = {L: d.site_xpos[legs[L].site].copy() for L in LEGS}
     td_foot = {L: None for L in LEGS}
-    hold_y = {L: None for L in LEGS}       # 支撑脚"钉住"的目标位置
+    hold_y = {L: None for L in LEGS}       # 支撑脚"钉住"的目标位置（世界 y,z）
+    prev_ct = {L: None for L in LEGS}      # 上一帧的足端 y,z（算足端速度）
     ct_first = {L: None for L in LEGS}     # 首次真实接触时的 y（用于量净滑移）
     last_contact = {L: False for L in LEGS}
     p0 = {L: None for L in LEGS}          # 离地点
@@ -442,7 +443,8 @@ def main():
             elif (not prev_stance[L]) and st:        # 落地
                 t_td[L] = 0.0
                 td_foot[L] = d.site_xpos[legs[L].site].copy()
-                hold_y[L] = float(td_foot[L][1])
+                hold_y[L] = np.array(td_foot[L][1:3])
+                prev_ct[L] = np.array(td_foot[L][1:3])
             if t_td[L] >= 0:
                 t_td[L] += dt
             prev_stance[L] = st
@@ -458,6 +460,8 @@ def main():
             # 真实落地时刻 = 进入支撑相后第一次判定为接触（不是相位切换时刻）
             if contact and not last_contact[L]:
                 ct_first[L] = float(d.site_xpos[legs[L].site][1])
+            if hold_y[L] is not None:
+                prev_ct[L] = np.array(d.site_xpos[legs[L].site][1:3])
             if st and contact and not last_contact[L]:
                 t_contact[L] = t
             if not st:
@@ -473,11 +477,11 @@ def main():
                 # 在世界 y 方向加一个 PD（只修水平，不碰竖直，免得和地面弹簧打架），
                 # 修正量限制在摩擦锥的一半以内。
                 if args.kp_hold > 0 and hold_y[L] is not None:
-                    fy_foot = float(d.site_xpos[legs[L].site][1])
-                    vy_foot = (fy_foot - float(prev_foot[L][1])) / max(dt, 1e-6)
-                    corr = args.kp_hold * (hold_y[L] - fy_foot) - args.kd_hold * vy_foot
-                    lim = 0.5 * args.mu * max(ff[1], 1e-6)
-                    ff = np.array([ff[0] + float(np.clip(corr, -lim, lim)), ff[1]])
+                    # 足端阻抗：钉住落地点（y-z），MPC 的力只做前馈
+                    p_now = np.array(d.site_xpos[legs[L].site][1:3])
+                    v_foot = (p_now - prev_ct[L]) / max(dt, 1e-6)
+                    ff = np.array(ff) + args.kp_hold * (hold_y[L] - p_now) \
+                        - args.kd_hold * v_foot
                 J = foot_jac(L)
                 tau = J.T @ ff
                 for j, k in enumerate(("rear", "front")):
