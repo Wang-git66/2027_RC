@@ -192,6 +192,9 @@ def main():
     ap.add_argument("--gif", default="")
     ap.add_argument("--duration", type=float, default=0.0)
     ap.add_argument("--distance", type=float, default=0.0, help="走出多少米后停止（0=不限）")
+    ap.add_argument("--hold-body-factor", type=float, default=1.0, help="机身速度系数（1.0 对应步态速度）")
+    ap.add_argument("--hold-body", action="store_true",
+                    help="机身按步态速度匀速前进（支撑相脚不打滑，动作最标准）")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--no-trot", action="store_true", help="四条腿同相（不是对角步态）")
@@ -444,6 +447,14 @@ def main():
                 print("[状态] TROT（开始对角步态）")
         else:
             el = t - t_state
+            if args.hold_body and args.free:
+                # 机身按步态速度沿 +y 匀速前进：支撑脚相对地面静止
+                d.qpos[0] = start_pos[0]
+                d.qpos[1] = start_pos[1] + args.v_base * args.hold_body_factor * (t - t3)
+                d.qpos[2] = args.target_z
+                d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]     # 机身姿态锁定（不翻滚）
+                d.qvel[:] = 0.0
+                mujoco.mj_forward(m, d)
             if args.kinematic_walk:
                 # 机身按 S/T 匀速前进（沿 +y），支撑相脚相对地面不动
                 v_body = args.v_base * args.speed   # 步长/支撑时间 == 支撑脚相对机身的速度
