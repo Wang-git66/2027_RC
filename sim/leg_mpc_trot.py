@@ -34,14 +34,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--z-target", type=float, default=None)
     ap.add_argument("--duration", type=float, default=8.0)
-    ap.add_argument("--v-cmd", type=float, default=0.20,
+    ap.add_argument("--v-cmd", type=float, default=0.15,
                     help="期望前进速度 m/s（实测 0.05~0.33 m/s 都能走）")
     ap.add_argument("--gait", default="trot", choices=["walk", "trot"])
     ap.add_argument("--cycle", type=float, default=None,
-                    help="步态周期 s（默认 walk 1.2 / trot 0.5；实测 0.55~0.6 反而 roll 变大）")
+                    help="步态周期 s（默认 walk 1.2 / trot 0.8；慢走：周期长、duty 高，摆动时间不变）")
     ap.add_argument("--duty", type=float, default=None,
-                    help="支撑相占比（默认 walk 0.75 / trot 0.85：0.85 时腾空 5%%、roll 3°，"
-                         "0.75 时腾空 10%%、roll 9°）")
+                    help="支撑相占比（默认 walk 0.75 / trot 0.90：周期拉长时必须配高 duty，"
+                         "否则单支撑时间变长会侧翻）")
     ap.add_argument("--lift", type=float, default=0.04,
                     help="抬腿高度 m")
     ap.add_argument("--kp-hold", type=float, default=0.0,
@@ -252,8 +252,8 @@ def main():
         duty = 0.75 if args.duty is None else args.duty
     else:
         PHASE0 = PHASE_TROT
-        T = 0.5 if args.cycle is None else args.cycle
-        duty = 0.85 if args.duty is None else args.duty
+        T = 0.8 if args.cycle is None else args.cycle
+        duty = 0.90 if args.duty is None else args.duty
     T_st = duty * T
     T_sw = (1.0 - duty) * T
 
