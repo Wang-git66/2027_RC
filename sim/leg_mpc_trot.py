@@ -34,8 +34,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--z-target", type=float, default=None)
     ap.add_argument("--duration", type=float, default=8.0)
-    ap.add_argument("--v-cmd", type=float, default=0.15,
-                    help="期望前进速度 m/s（实测 0.05~0.33 m/s 都能走）")
+    ap.add_argument("--v-cmd", type=float, default=-0.12,
+                    help="期望速度 m/s。注意：本模型前腿 FL/FR 在 y=-0.235，"
+                         "车头朝 -y —— 负值才是朝车头方向前进（正值是倒着走）")
     ap.add_argument("--gait", default="trot", choices=["walk", "trot"])
     ap.add_argument("--cycle", type=float, default=None,
                     help="步态周期 s（默认 walk 1.2 / trot 0.8；慢走：周期长、duty 高，摆动时间不变）")
@@ -581,6 +582,7 @@ def main():
         t += dt
 
         if renderer is not None and step % 20 == 0:
+            cam.lookat[:] = [d.qpos[0], d.qpos[1], 0.25]   # 相机跟随机身
             renderer.update_scene(d, camera=cam)
             frames.append(renderer.render().copy())
         if viewer is not None and step % 10 == 0:
@@ -626,7 +628,8 @@ def main():
     z = np.array(z_h); y = np.array(y_h); rp = np.array(rp_h)
     n_tail = min(len(z), int(2.0 / dt))
     print("\n=== 结果 ===")
-    print(f"前进 {y[-1]-y[0]:+.3f} m   平均速度 {(y[-1]-y[0])/max(t,1e-6):+.3f} m/s")
+    print(f"位移 {y[-1]-y[0]:+.3f} m（负=朝车头方向）   "
+          f"平均速度 {(y[-1]-y[0])/max(t,1e-6):+.3f} m/s")
     print(f"高度 {z.min():.3f}~{z.max():.3f} m（末段均值 {z[-n_tail:].mean():.3f}，"
           f"目标 {z_ref:.3f}）")
     if args.push_x or args.push_y:
