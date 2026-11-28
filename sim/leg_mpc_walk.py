@@ -44,6 +44,7 @@ def main():
     ap.add_argument("--fz-min", type=float, default=3.0)
     ap.add_argument("--fz-max", type=float, default=150.0)
     ap.add_argument("--mu", type=float, default=0.5)
+    ap.add_argument("--tau-max", type=float, default=25.0)
     ap.add_argument("--duration", type=float, default=6.0)
     ap.add_argument("--view", action="store_true")
     args = ap.parse_args()
@@ -209,10 +210,14 @@ def main():
         for L in LEGS:
             if L in F:
                 J = foot_jac(L)
-                # 落地缓冲：支撑前 60 ms 内力量从 0.3 渐增到 1.0
+                # 落地缓冲 + 力矩可行性校验
                 age = t - stance_start.get(L, t)
                 blend = min(1.0, 0.3 + 0.7 * age / 0.06)
-                tau = -(J.T @ (F[L] * blend))
+                Fl = F[L] * blend
+                tmax = np.max(np.abs(J.T @ Fl))
+                if tmax > args.tau_max:
+                    Fl = Fl * (args.tau_max / tmax)
+                tau = -(J.T @ Fl)
                 d.ctrl[act(L, "rear")] = float(np.clip(tau[0], -70, 70))
                 d.ctrl[act(L, "front")] = float(np.clip(tau[1], -70, 70))
             else:
