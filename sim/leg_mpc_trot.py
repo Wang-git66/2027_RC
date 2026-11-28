@@ -36,7 +36,7 @@ def main():
     ap.add_argument("--duration", type=float, default=60.0)
     ap.add_argument("--distance", type=float, default=1.0,
                     help="走到这个距离就自动减速停下（0=按 duration 跑满）")
-    ap.add_argument("--v-cmd", type=float, default=-0.12,
+    ap.add_argument("--v-cmd", type=float, default=-0.08,
                     help="期望速度 m/s。注意：本模型前腿 FL/FR 在 y=-0.235，"
                          "车头朝 -y —— 负值才是朝车头方向前进（正值是倒着走）")
     ap.add_argument("--gait", default="trot", choices=["walk", "trot"])
