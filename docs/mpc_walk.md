@@ -1178,3 +1178,22 @@ python3 sim/leg_mpc_trot.py --swing-curve csv --cycle 1.0 --duty 0.88 --v-cmd -0
 1 m 现在要 15.4 s（原来 12.3 s）。末段 z 0.290，roll 3.2°，判定 ✅。
 
 ![slow1m](out/walk_1m_slow.gif)
+
+---
+
+# 第 24 轮：回退到第 22 轮的默认速度
+
+上一版（第 23 轮）把 `--v-cmd` 默认从 −0.12 改到 −0.08（0.061 m/s）。现在回退：
+
+```
+--v-cmd -0.12   ->   实际 0.094 m/s，1 m 用 12.3 s，roll 2.8°，pitch 2.1°
+```
+
+1 m 走完 12.3 s（含起身共约 14 s），末段 z 0.293。
+
+想临时慢走仍可用参数覆盖，不必改默认：
+
+```bash
+python3 sim/leg_mpc_trot.py --v-cmd -0.08     # 0.061 m/s（第23轮那版）
+python3 sim/leg_mpc_trot.py --v-cmd -0.10     # 介于两者之间（roll 会到 6.7°）
+```
