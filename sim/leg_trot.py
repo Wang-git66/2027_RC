@@ -220,6 +220,11 @@ def main():
     m = mujoco.MjModel.from_xml_path(path)
     d = mujoco.MjData(m)
     if args.free:
+        # 地面接触调硬一点，减少"陷进地面"的视觉穿透
+        for gi in range(m.ngeom):
+            if m.geom_type[gi] == mujoco.mjtGeom.mjGEOM_PLANE:
+                m.geom_solref[gi] = [0.002, 1.0]
+                m.geom_solimp[gi] = [0.95, 0.99, 0.001, 0.5, 2.0]
         d.qpos[0:3] = [0.0, 0.0, args.base_z]
         d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
     mujoco.mj_forward(m, d)
@@ -401,6 +406,7 @@ def main():
         return h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
 
     stats = {"min_foot": 9.9, "min_base": 9.9}
+
     STATE = "START"
     t_state = 0.0
     tv = 0.0
@@ -453,8 +459,9 @@ def main():
             for L in LEGS:
                 off = 0.0 if args.no_trot else PHASE_OFFSET[L]
                 ph = (0.90 + el / period + off) % 1.0
-                idx = int(ph * len(rows)) % len(rows)
                 dq = corr.get(L, np.zeros(2))
+                leg = legs[L]
+                idx = int(ph * len(rows)) % len(rows)
                 d.ctrl[act(L, "rear")] = Q[L][idx, 0] + dq[0]
                 d.ctrl[act(L, "front")] = Q[L][idx, 1] + dq[1]
 
