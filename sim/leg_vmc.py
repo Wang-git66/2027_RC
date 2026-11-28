@@ -41,6 +41,9 @@ def main():
     ap.add_argument("--push-torque", type=float, default=0.0, help="阶跃扰动力矩 N·m（绕 x，roll）")
     ap.add_argument("--push-start", type=float, default=3.0, help="扰动开始时刻 s")
     ap.add_argument("--push-time", type=float, default=0.2, help="扰动持续时间 s")
+    ap.add_argument("--v-cmd", type=float, default=0.0, help="MPC 期望前进速度 m/s（0=不用 MPC）")
+    ap.add_argument("--zmp-margin", type=float, default=0.06, help="支撑多边形半长 m")
+    ap.add_argument("--a-max", type=float, default=0.8, help="加速度上限 m/s^2")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--gif", default="")
     args = ap.parse_args()
@@ -196,9 +199,41 @@ def main():
             if args.push_torque:
                 d.xfrc_applied[base_bid, 3] = args.push_torque
 
+        # ---- 简化 MPC：速度参考 + ZMP 可行域 ----
+        y_ref = 0.0
+        v_ref = 0.0
+        a_ref = 0.0
+        if args.v_cmd > 0.0:
+            h = args.z_target
+            g = 9.81
+            # 当前 ZMP 相对支撑中心的位置决定还能往前冲多少
+            zmp = d.qpos[1] - h / g * 0.0
+            a_des = 2.0 * (args.v_cmd - d.qvel[1])
+            a_des = float(np.clip(a_des, -args.a_max, args.a_max))
+            # 若加速度会让 ZMP 越界，则截断
+            zmp_if = d.qpos[1] - h / g * a_des
+            if zmp_if > args.zmp_margin:
+                a_des = (d.qpos[1] - args.zmp_margin) * g / h
+            if zmp_if < -args.zmp_margin:
+                a_des = (d.qpos[1] + args.zmp_margin) * g / h
+            v_ref = d.qvel[1] + a_des * 0.05
+            y_ref = d.qpos[1] + v_ref * 0.05
+            a_ref = a_des
+            # 目标位置跟随（把 y 参考项交给 MPC）
+            mpc_y = y_ref
+            mpc_v = v_ref
+            mpc_a = a_ref
+        else:
+            mpc_y = 0.0
+            mpc_v = 0.0
+            mpc_a = 0.0
+
         e_z = args.z_target - d.qpos[2]
         Fz_d = mt * (args.kp_z * e_z - args.kd_z * d.qvel[2]) + mt * 9.81
-        Fy_d = mt * (args.kp_y * (0.0 - d.qpos[1]) - args.kd_y * d.qvel[1])
+        if args.v_cmd > 0.0:
+            Fy_d = mt * (args.kp_y * (mpc_y - d.qpos[1]) + args.kd_y * (mpc_v - d.qvel[1]) + mpc_a)
+        else:
+            Fy_d = mt * (args.kp_y * (0.0 - d.qpos[1]) - args.kd_y * d.qvel[1])
         Mx_d = -(args.kp_att * roll + args.kd_att * d.qvel[3]) * mt
         My_d = -(args.kp_att * pitch + args.kd_att * d.qvel[4]) * mt
 
@@ -231,6 +266,8 @@ def main():
     T = np.array(tau_hist)
     print(f"\n机身高度 {z.min():.3f}~{z.max():.3f}（末段波动 {z[-500:].std()*1000:.1f} mm）")
     print(f"力矩峰值 {np.abs(T).max():.1f} N·m   平均 {np.abs(T).mean():.1f} N·m")
+    y_arr = np.array(y_hist) if y_hist else np.array([0.0])
+    print(f"前进 {y_arr[-1]-y_arr[0]:+.3f} m   末速 {d.qvel[1]:+.3f} m/s   最大侧移 {np.abs(y_arr-y_arr[0]).max()*1000:.1f} mm")
     if args.push_force or args.push_torque:
         y = np.array(y_hist)
         rp = np.array(rp_hist)
