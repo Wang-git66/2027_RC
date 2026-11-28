@@ -48,6 +48,10 @@ def main():
     d.qpos[3:7] = [1, 0, 0, 0]
     mujoco.mj_forward(m, d)
 
+    def smooth(k):
+        k = min(max(k, 0.0), 1.0)
+        return k * k * (3 - 2 * k)
+
     legs = {L: LegIK(m, d, L) for L in LEGS}
     site_ids = [i for i in range(m.nsite)
                 if "closure" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SITE, i) or "")]
@@ -91,6 +95,17 @@ def main():
         mujoco.mj_step(m, d)
     print(f"站立稳定后机身高度 {d.qpos[2]:.3f} m")
 
+    # ---- 录制前先蹲下（不进画面）----
+    pre_steps = int(args.lie_time / float(m.opt.timestep))
+    for i in range(pre_steps):
+        uu = smooth(i / max(pre_steps - 1, 1))
+        for L in LEGS:
+            q = (1 - uu) * q_stand[L] + uu * q_lie[L]
+            d.ctrl[act(L, "rear")] = q[0]
+            d.ctrl[act(L, "front")] = q[1]
+        mujoco.mj_step(m, d)
+    print(f"蹲好后机身高度 {d.qpos[2]:.3f} m（开始录制：蹲着 -> 站起）")
+
     viewer = None
     renderer = None
     cam = None
@@ -107,26 +122,19 @@ def main():
         cam.distance = 1.4
         cam.lookat[:] = [0.0, 0.0, 0.25]
 
-    def smooth(k):
-        k = min(max(k, 0.0), 1.0)
-        return k * k * (3 - 2 * k)
-
     dt = float(m.opt.timestep)
     t = 0.0
     k = 0
     z_hist = []
     print(f"蹲下 {args.lie_time:.1f}s -> 趴卧 {args.hold_time:.1f}s -> 起身 {args.stand_time:.1f}s")
-    total = args.lie_time + args.hold_time + args.stand_time
+    total = args.hold_time + args.stand_time
 
     while t < total:
-        if t < args.lie_time:
-            u = smooth(t / max(args.lie_time, 1e-3))
-            stage = "蹲下"
-        elif t < args.lie_time + args.hold_time:
-            u = 1.0
-            stage = "趴卧"
+        if t < args.hold_time:
+            u = 0.0
+            stage = "蹲着"
         else:
-            u = smooth((t - args.lie_time - args.hold_time) / max(args.stand_time, 1e-3))
+            u = smooth((t - args.hold_time) / max(args.stand_time, 1e-3))
             stage = "起身"
 
         for L in LEGS:
