@@ -3,3 +3,6 @@ models/
 versions/
 *.so
 .vscode/
+
+__pycache__/
+*.pyc
