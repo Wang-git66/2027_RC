@@ -42,6 +42,16 @@ def main():
                     help="支撑相占比（默认 walk 0.75 / trot 0.85：0.85 时腾空 5%%、roll 3°，"
                          "0.75 时腾空 10%%、roll 9°）")
     ap.add_argument("--lift", type=float, default=0.06, help="抬腿高度 m")
+    ap.add_argument("--t-hold", type=float, default=0.8,
+                    help="起步前先原地静止这么久（四脚着地，速度 0）")
+    ap.add_argument("--crouch", type=float, default=0.25,
+                    help="起身前先蹲到这个机身高度（0=不蹲）")
+    ap.add_argument("--t-crouch", type=float, default=0.9, help="蹲下用时 s")
+    ap.add_argument("--t-stand", type=float, default=1.0, help="起身用时 s")
+    ap.add_argument("--t-accel", type=float, default=1.2, help="起步加速用时 s")
+    ap.add_argument("--force-gain-static", type=float, default=0.92,
+                    help="腿不动时的力增益（站立标定值）；腿一动阻尼吃掉力矩，"
+                         "需要升到 --force-gain")
     ap.add_argument("--sway", type=float, default=0.05,
                     help="抬腿时绕 y 轴的侧倾角 rad（把质心移进支撑三角形，否则裕度为 0）")
     ap.add_argument("--k-raibert", type=float, default=0.08)
@@ -268,20 +278,44 @@ def main():
         roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
         pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
 
-        # 慢积分：v 和 z 的稳态偏差由 MPC 自身消不掉（无积分项）
+        # 起步序列：静止 -> 蹲 -> 起身 -> 平滑加速
+        t1 = args.t_hold
+        t2 = t1 + args.t_crouch
+        t3 = t2 + args.t_stand
+        z_low = min(args.crouch, z_ref) if args.crouch > 0 else z_ref
+
+        def _smooth(x):
+            x = float(np.clip(x, 0.0, 1.0))
+            return x * x * (3.0 - 2.0 * x)
+
+        if t < t1:
+            z_cmd = z_ref
+        elif t < t2:
+            z_cmd = z_ref + (z_low - z_ref) * _smooth((t - t1) / max(args.t_crouch, 1e-6))
+        elif t < t3:
+            z_cmd = z_low + (z_ref - z_low) * _smooth((t - t2) / max(args.t_stand, 1e-6))
+        else:
+            z_cmd = z_ref
+        t_gait = max(0.0, t - t3)
+        vr = float(np.clip(t_gait / max(args.t_accel, 1e-6), 0.0, 1.0))
+        vr = vr * vr * (3.0 - 2.0 * vr)
+
         v_now = float(d.qvel[1])
-        v_trim = float(np.clip(v_trim + args.ki_v * (args.v_cmd - v_now) * dt,
-                               -0.10, 0.10))
-        z_trim = float(np.clip(z_trim + args.ki_z * (z_ref - float(d.qpos[2])) * dt,
-                               -0.03, 0.03))
-        v_eff = args.v_cmd + v_trim
-        z_eff = z_ref + z_trim
+        if t_gait > 0.0:
+            v_trim = float(np.clip(v_trim + args.ki_v * (args.v_cmd - v_now) * dt,
+                                   -0.10, 0.10))
+            z_trim = float(np.clip(z_trim + args.ki_z * (z_ref - float(d.qpos[2])) * dt,
+                                   -0.03, 0.03))
+        v_eff = (args.v_cmd + v_trim) * vr
+        # 力增益随“腿是否在动”调度：静止 0.92，走起来升到 1.25
+        fg = args.force_gain_static + (args.force_gain - args.force_gain_static) * vr
+        z_eff = z_cmd + z_trim
 
         # ---------- MPC：horizon 内的接触时序 ----------
         if step % decim == 0:
             sched = np.zeros((args.horizon, len(LEGS)), bool)
             for k in range(args.horizon):
-                tk = t + k / args.mpc_hz
+                tk = t_gait + k / args.mpc_hz
                 for i, L in enumerate(LEGS):
                     sched[k, i] = stance_of(L, tk)
             # 前几步用实测接触状态覆盖：腾空时绝不能假设脚下有支撑，
@@ -290,12 +324,12 @@ def main():
                 for i, L in enumerate(LEGS):
                     zf = float(d.site_xpos[legs[L].site][2])
                     sched[k, i] = bool(zf <= z_ground + args.contact_tol
-                                       and stance_of(L, t))
+                                       and stance_of(L, t_gait))
             x0 = np.array([d.qpos[1], d.qpos[2], roll, pitch,
                            d.qvel[1], d.qvel[2], d.qvel[3], d.qvel[4]])
             xref = np.zeros((args.horizon + 1, 8))
             for k in range(args.horizon + 1):
-                tk = t + k / args.mpc_hz
+                tk = t_gait + k / args.mpc_hz
                 tilt = 0.0
                 for L in LEGS:
                     if not stance_of(L, tk):
@@ -317,7 +351,7 @@ def main():
 
         # ---------- 相位推进 + 落地/离地事件 ----------
         for i, L in enumerate(LEGS):
-            st = stance_of(L, t)
+            st = stance_of(L, t_gait)
             if prev_stance[L] and not st:            # 离地
                 p0[L] = d.site_xpos[legs[L].site].copy()
                 v = float(d.qvel[1])
@@ -335,7 +369,7 @@ def main():
 
         # ---------- 出力 ----------
         for i, L in enumerate(LEGS):
-            st = stance_of(L, t)
+            st = stance_of(L, t_gait)
             zf = float(d.site_xpos[legs[L].site][2])
             gate = float(np.clip((z_ground + args.contact_tol - zf)
                                  / max(args.contact_tol, 1e-6), 0.0, 1.0))
@@ -356,7 +390,7 @@ def main():
                 J = foot_jac(L)
                 tau = J.T @ ff
                 for j, k in enumerate(("rear", "front")):
-                    val = -tau[j] * args.force_gain
+                    val = -tau[j] * fg
                     d.ctrl[act(L, k)] = float(np.clip(val, -args.tau_max, args.tau_max))
                 swing_dbg.pop(L, None)
             else:
@@ -374,7 +408,7 @@ def main():
                     p[2] = z_ground - args.push_down
                     u_ph = 1.0
                 else:
-                    u_ph = (phase_of(L, t) - duty) / (1.0 - duty)
+                    u_ph = (phase_of(L, t_gait) - duty) / (1.0 - duty)
                     u_ph = min(max(u_ph, 0.0), 1.0)
                     s5 = 10 * u_ph ** 3 - 15 * u_ph ** 4 + 6 * u_ph ** 5
                     a, b = p0[L], p1[L]
