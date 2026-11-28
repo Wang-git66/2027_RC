@@ -45,6 +45,12 @@ def main():
     ap.add_argument("--sway", type=float, default=0.05,
                     help="抬腿时绕 y 轴的侧倾角 rad（把质心移进支撑三角形，否则裕度为 0）")
     ap.add_argument("--k-raibert", type=float, default=0.08)
+    ap.add_argument("--raibert-cmd", type=float, default=0.0,
+                    help="落脚点前馈用 v_cmd 的比例 (0=用实测 v，1=用 v_cmd)")
+    ap.add_argument("--ki-v", type=float, default=0.6,
+                    help="速度积分增益（消掉 MPC 无积分造成的稳态速度偏差）")
+    ap.add_argument("--ki-z", type=float, default=0.6,
+                    help="高度积分增益（消掉稳态高度偏差）")
     ap.add_argument("--kp-swing", type=float, default=80.0)
     ap.add_argument("--kd-swing", type=float, default=4.0)
     ap.add_argument("--land-ramp", type=float, default=0.04, help="落地力渐变时间 s")
@@ -224,6 +230,7 @@ def main():
 
     swing_dbg = {}
     prev_stance = {L: stance_of(L, 0.0) for L in LEGS}
+    v_trim, z_trim = 0.0, 0.0              # 慢积分：补 MPC 没有积分造成的稳态误差
     t_contact = {L: -1.0 for L in LEGS}     # 真正踩到地的时刻
     last_contact = {L: False for L in LEGS}
     p0 = {L: None for L in LEGS}          # 离地点
@@ -244,6 +251,15 @@ def main():
         w, xq, yq, zq = d.qpos[3:7]
         roll = np.arctan2(2 * (w * xq + yq * zq), 1 - 2 * (xq * xq + yq * yq))
         pitch = np.arcsin(np.clip(2 * (w * yq - zq * xq), -1, 1))
+
+        # 慢积分：v 和 z 的稳态偏差由 MPC 自身消不掉（无积分项）
+        v_now = float(d.qvel[1])
+        v_trim = float(np.clip(v_trim + args.ki_v * (args.v_cmd - v_now) * dt,
+                               -0.10, 0.10))
+        z_trim = float(np.clip(z_trim + args.ki_z * (z_ref - float(d.qpos[2])) * dt,
+                               -0.03, 0.03))
+        v_eff = args.v_cmd + v_trim
+        z_eff = z_ref + z_trim
 
         # ---------- MPC：horizon 内的接触时序 ----------
         if step % decim == 0:
@@ -268,8 +284,8 @@ def main():
                 for L in LEGS:
                     if not stance_of(L, tk):
                         tilt = -args.sway if L in ("FL", "RL") else args.sway
-                xref[k] = [d.qpos[1] + args.v_cmd * (k + 1) / args.mpc_hz,
-                           z_ref, 0.0, tilt, args.v_cmd, 0.0, 0.0, 0.0]
+                xref[k] = [d.qpos[1] + v_eff * (k + 1) / args.mpc_hz,
+                           z_eff, 0.0, tilt, v_eff, 0.0, 0.0, 0.0]
             t0 = time.perf_counter()
             u, info = mpc.solve(x0, x_ref=xref, sched=sched)
             solve_ms.append((time.perf_counter() - t0) * 1e3)
@@ -282,15 +298,17 @@ def main():
         for L in LEGS:
             hip_now(L)
 
+
         # ---------- 相位推进 + 落地/离地事件 ----------
         for i, L in enumerate(LEGS):
             st = stance_of(L, t)
             if prev_stance[L] and not st:            # 离地
                 p0[L] = d.site_xpos[legs[L].site].copy()
                 v = float(d.qvel[1])
+                v_ref = v + args.raibert_cmd * (v_eff - v)
                 p1[L] = np.array([hip_now(L)[0],
-                                  hip_now(L)[1] + v * T_st * 0.5
-                                  + args.k_raibert * (v - args.v_cmd),
+                                  hip_now(L)[1] + v_ref * T_st * 0.5
+                                  + args.k_raibert * (v - v_eff),
                                   z_ground])
                 t_td[L] = -1.0
             elif (not prev_stance[L]) and st:        # 落地
@@ -330,8 +348,9 @@ def main():
                     p0[L] = d.site_xpos[legs[L].site].copy()
                     v = float(d.qvel[1])
                     hp = hip_now(L)
-                    p1[L] = np.array([hp[0], hp[1] + v * T_st * 0.5
-                                      + args.k_raibert * (v - args.v_cmd), z_ground])
+                    p1[L] = np.array([hp[0], hp[1]
+                                      + (v + args.raibert_cmd * (args.v_cmd - v)) * T_st * 0.5
+                                      + args.k_raibert * (v - v_eff), z_ground])
                 if st:
                     # 相位已进支撑相但脚还在空中：压向落点，绝不施力
                     p = (np.array(p1[L]) if p1[L] is not None
