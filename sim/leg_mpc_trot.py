@@ -44,6 +44,9 @@ def main():
                          "0.75 时腾空 10%%、roll 9°）")
     ap.add_argument("--lift", type=float, default=0.03,
                     help="抬腿高度 m（越小越不像弹跳）")
+    ap.add_argument("--kp-hold", type=float, default=0.0,
+                    help="支撑脚水平钉住刚度 N/m（实测：开启反而滑得更多，别用）")
+    ap.add_argument("--kd-hold", type=float, default=30.0, help="支撑脚水平阻尼 N·s/m")
     ap.add_argument("--t-hold", type=float, default=0.8,
                     help="起步前先原地静止这么久（四脚着地，速度 0）")
     ap.add_argument("--getup", type=int, default=1, help="从趴卧开始（0=直接站立起步）")
@@ -291,9 +294,12 @@ def main():
     # 支撑脚滑动统计：世界系下足端每步位移（理想应≈0）
     slip_acc = {L: 0.0 for L in LEGS}
     slip_hist = []
+    slip_cnt = {L: 0 for L in LEGS}
     step_disp = []                          # 每次落脚到离地的净位移（正=向前）
     prev_foot = {L: d.site_xpos[legs[L].site].copy() for L in LEGS}
     td_foot = {L: None for L in LEGS}
+    hold_y = {L: None for L in LEGS}       # 支撑脚"钉住"的目标位置
+    ct_first = {L: None for L in LEGS}     # 首次真实接触时的 y（用于量净滑移）
     last_contact = {L: False for L in LEGS}
     p0 = {L: None for L in LEGS}          # 离地点
     p1 = {L: None for L in LEGS}          # 落地点
@@ -415,12 +421,16 @@ def main():
         for i, L in enumerate(LEGS):
             st = stance_of(L, t_gait)
             if prev_stance[L] and not st:            # 离地
+                hold_y[L] = None
                 if td_foot[L] is not None:
                     slip_hist.append(slip_acc[L])
-                    step_disp.append(float(d.site_xpos[legs[L].site][1]
-                                           - td_foot[L][1]))
+                    if ct_first[L] is not None:
+                        step_disp.append(float(d.site_xpos[legs[L].site][1]
+                                               - ct_first[L]))
+                        ct_first[L] = None
                     td_foot[L] = None
                 slip_acc[L] = 0.0
+                slip_cnt[L] = 0
                 p0[L] = d.site_xpos[legs[L].site].copy()
                 v = float(d.qvel[1])
                 v_ref = v + args.raibert_cmd * (v_eff - v)
@@ -432,6 +442,7 @@ def main():
             elif (not prev_stance[L]) and st:        # 落地
                 t_td[L] = 0.0
                 td_foot[L] = d.site_xpos[legs[L].site].copy()
+                hold_y[L] = float(td_foot[L][1])
             if t_td[L] >= 0:
                 t_td[L] += dt
             prev_stance[L] = st
@@ -445,6 +456,8 @@ def main():
             contact = gate > 0.0
 
             # 真实落地时刻 = 进入支撑相后第一次判定为接触（不是相位切换时刻）
+            if contact and not last_contact[L]:
+                ct_first[L] = float(d.site_xpos[legs[L].site][1])
             if st and contact and not last_contact[L]:
                 t_contact[L] = t
             if not st:
@@ -456,6 +469,15 @@ def main():
                 blend = 1.0 if args.land_ramp <= 0 else min(1.0, age / args.land_ramp)
                 blend *= gate
                 ff = f_new[i] * blend
+                # 水平"钉住"：支撑脚被拖着滑 ~19mm/步，就是脚上没有真正的约束。
+                # 在世界 y 方向加一个 PD（只修水平，不碰竖直，免得和地面弹簧打架），
+                # 修正量限制在摩擦锥的一半以内。
+                if args.kp_hold > 0 and hold_y[L] is not None:
+                    fy_foot = float(d.site_xpos[legs[L].site][1])
+                    vy_foot = (fy_foot - float(prev_foot[L][1])) / max(dt, 1e-6)
+                    corr = args.kp_hold * (hold_y[L] - fy_foot) - args.kd_hold * vy_foot
+                    lim = 0.5 * args.mu * max(ff[1], 1e-6)
+                    ff = np.array([ff[0] + float(np.clip(corr, -lim, lim)), ff[1]])
                 J = foot_jac(L)
                 tau = J.T @ ff
                 for j, k in enumerate(("rear", "front")):
@@ -504,6 +526,7 @@ def main():
             in_ct = zf <= z_ground + args.contact_tol * 0.5
             if stance_of(L, t_gait) and in_ct and td_foot[L] is not None:
                 slip_acc[L] += float(np.linalg.norm(fp - prev_foot[L]))
+                slip_cnt[L] += 1
             prev_foot[L] = fp.copy()
 
         mujoco.mj_step(m, d)
@@ -578,11 +601,13 @@ def main():
         back = float(np.mean(vv < -0.02)) if len(vv) else 0.0
         print(f"纵向：迈步中倒退时间占比 {back*100:.1f}%（v<-0.02 m/s），"
               f"速度 {vv.mean():+.3f} m/s")
-    if slip_hist:
-        sl = np.array(slip_hist) * 1000
+    if step_disp:
         sd = np.array(step_disp) * 1000
-        print(f"支撑脚滑动：每步 {sl.mean():.1f} mm（最大 {sl.max():.1f}）；"
-              f"落脚净位移 {sd.mean():+.1f} mm（正=向前）")
+        jit = np.array(slip_hist) / np.maximum(np.array(
+            [1] * len(slip_hist)), 1) if False else None
+        print(f"支撑脚：整步净滑移 {sd.mean():+.1f} mm/步"
+              f"（最大 {np.abs(sd).max():.1f}，正=朝前进方向滑）")
+
     print(f"实时率 {(time.perf_counter()-t_wall0)/max(t,1e-6):.2f}×")
     print("判定：", "翻倒 ❌" if fallen else "未翻倒 ✅")
     if frames:
