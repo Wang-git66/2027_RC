@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""四足从趴卧站起。
+"""四足：从蹲姿慢慢站起，然后原地站定（不移动、不乱跳、动作平滑）。
 
-流程：
-  1. 机身放低（0.10 m），四条腿折叠，机身贴地；
-  2. 稳定 1 秒（保持趴卧）；
-  3. 四条腿同步缓慢伸展，把机身顶起来；
-  4. 到站立高度（0.28 m）保持。
+要点：
+  - 初始化时先在站立姿态静置，让闭链约束收敛（否则开局会被约束弹飞）；
+  - 正式录制前"悄悄"蹲下，所以画面从蹲姿开始；
+  - 站起用五次多项式（位置/速度/加速度都连续）+ 指令一阶低通，动作丝滑；
+  - 全程锁住机身水平位置（x=y=0），只在竖直方向随腿伸展变化。
 
 用法：
   python3 sim/leg_standup.py --view
@@ -24,16 +24,13 @@ from leg_trot import LEGS, build, LegIK  # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--lie-z", type=float, default=0.10, help="趴卧时机身高度")
     ap.add_argument("--stand-z", type=float, default=0.28, help="站立时机身高度")
-    ap.add_argument("--lie-foot", type=float, default=0.09, help="趴卧时足端到髋的竖直距离")
     ap.add_argument("--stand-foot", type=float, default=0.26, help="站立时足端到髋的竖直距离")
-    ap.add_argument("--lie-time", type=float, default=1.0, help="趴卧保持时间")
-    ap.add_argument("--stand-time", type=float, default=3.0, help="起身用时")
-    ap.add_argument("--hold-time", type=float, default=1.5, help="站好后保持")
-    ap.add_argument("--end-hold", type=float, default=3.0, help="站起来后静立多久")
-    ap.add_argument("--no-drift", action="store_true", default=True,
-                    help="站起时锁住水平位置（原定不动）")
+    ap.add_argument("--lie-foot", type=float, default=0.13, help="蹲着时足端到髋的竖直距离")
+    ap.add_argument("--hold-time", type=float, default=1.5, help="蹲着保持多久")
+    ap.add_argument("--stand-time", type=float, default=12.0, help="站起用时")
+    ap.add_argument("--end-hold", type=float, default=3.0, help="站好后静立多久")
+    ap.add_argument("--smooth-tau", type=float, default=0.12, help="指令低通时间常数 s")
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--gif", default="")
     args = ap.parse_args()
@@ -51,9 +48,9 @@ def main():
     d.qpos[3:7] = [1, 0, 0, 0]
     mujoco.mj_forward(m, d)
 
-    def smooth(k):
+    def smoother(k):
         k = min(max(k, 0.0), 1.0)
-        return k * k * (3 - 2 * k)
+        return k * k * k * (k * (k * 6 - 15) + 10)
 
     legs = {L: LegIK(m, d, L) for L in LEGS}
     site_ids = [i for i in range(m.nsite)
@@ -76,17 +73,13 @@ def main():
     def act(L, k):
         return LEGS.index(L) * 2 + (0 if k == "rear" else 1)
 
-    q_lie, q_stand = {}, {}
+    q_stand, q_lie = {}, {}
     for L in LEGS:
         legs[L].last = None
-        q_lie[L] = legs[L].ik(np.array([0.0, -args.lie_foot]), np.zeros(2))
-        q_stand[L] = legs[L].ik(np.array([0.0, -args.stand_foot]), q_lie[L])
-    for L in LEGS:
-        d.qpos[legs[L].adr[0]] = q_lie[L][0]
-        d.qpos[legs[L].adr[1]] = q_lie[L][1]
-    mujoco.mj_forward(m, d)
+        q_stand[L] = legs[L].ik(np.array([0.0, -args.stand_foot]), np.zeros(2))
+        q_lie[L] = legs[L].ik(np.array([0.0, -args.lie_foot]), q_stand[L].copy())
 
-    # 先在站立姿态稳定 800 步（闭链收敛、脚落地）
+    # 站立姿态静置，让闭链收敛
     for L in LEGS:
         d.qpos[legs[L].adr[0]] = q_stand[L][0]
         d.qpos[legs[L].adr[1]] = q_stand[L][1]
@@ -96,18 +89,24 @@ def main():
             d.ctrl[act(L, "rear")] = q_stand[L][0]
             d.ctrl[act(L, "front")] = q_stand[L][1]
         mujoco.mj_step(m, d)
-    print(f"站立稳定后机身高度 {d.qpos[2]:.3f} m")
 
-    # ---- 录制前先蹲下（不进画面）----
-    pre_steps = int(args.lie_time / float(m.opt.timestep))
+    x0, y0 = float(d.qpos[0]), float(d.qpos[1])
+
+    # 悄悄蹲下（不进画面）
+    dt = float(m.opt.timestep)
+    qf = {L: q_stand[L].copy() for L in LEGS}
+    pre_steps = int(max(args.hold_time, 0.6) / dt)
     for i in range(pre_steps):
-        uu = smooth(i / max(pre_steps - 1, 1))
+        u = smoother(i / max(pre_steps - 1, 1))
         for L in LEGS:
-            q = (1 - uu) * q_stand[L] + uu * q_lie[L]
-            d.ctrl[act(L, "rear")] = q[0]
-            d.ctrl[act(L, "front")] = q[1]
+            q = (1 - u) * q_stand[L] + u * q_lie[L]
+            qf[L] = qf[L] + (dt / (args.smooth_tau + dt)) * (q - qf[L])
+            d.ctrl[act(L, "rear")] = qf[L][0]
+            d.ctrl[act(L, "front")] = qf[L][1]
         mujoco.mj_step(m, d)
-    print(f"蹲好后机身高度 {d.qpos[2]:.3f} m（开始录制：蹲着 -> 站起）")
+        d.qpos[0], d.qpos[1] = x0, y0
+        d.qvel[0] = d.qvel[1] = 0.0
+    print(f"蹲好：机身高度 {d.qpos[2]:.3f} m")
 
     viewer = None
     renderer = None
@@ -121,39 +120,36 @@ def main():
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         cam.azimuth = 125.0
-        cam.elevation = -12.0
+        cam.elevation = -14.0
         cam.distance = 1.4
-        cam.lookat[:] = [0.0, 0.0, 0.25]
+        cam.lookat[:] = [0.0, 0.0, 0.24]
 
-    x0, y0 = float(d.qpos[0]), float(d.qpos[1])
-    dt = float(m.opt.timestep)
+    total = args.hold_time + args.stand_time + args.end_hold
     t = 0.0
     k = 0
-    z_hist = []
-    print(f"蹲下 {args.lie_time:.1f}s -> 趴卧 {args.hold_time:.1f}s -> 起身 {args.stand_time:.1f}s")
-    total = args.hold_time + args.stand_time + args.end_hold
+    cmd_hist, z_hist = [], []
+    print(f"录制：蹲着 {args.hold_time:.1f}s -> 站起 {args.stand_time:.1f}s -> 站定 {args.end_hold:.1f}s")
 
     while t < total:
         if t < args.hold_time:
-            u = 0.0
-            stage = "蹲着"
+            u, stage = 1.0, "蹲着"
+        elif t < args.hold_time + args.stand_time:
+            u = 1.0 - smoother((t - args.hold_time) / max(args.stand_time, 1e-3))
+            stage = "起身"
         else:
-            u = smooth((t - args.hold_time) / max(args.stand_time, 1e-3))
-            stage = "起身" if t < args.hold_time + args.stand_time else "站立"
+            u, stage = 0.0, "站立"
 
         for L in LEGS:
-            q = (1 - u) * q_lie[L] + u * q_stand[L]
-            d.ctrl[act(L, "rear")] = q[0]
-            d.ctrl[act(L, "front")] = q[1]
+            q = (1 - u) * q_stand[L] + u * q_lie[L]
+            qf[L] = qf[L] + (dt / (args.smooth_tau + dt)) * (q - qf[L])
+            d.ctrl[act(L, "rear")] = qf[L][0]
+            d.ctrl[act(L, "front")] = qf[L][1]
 
         mujoco.mj_step(m, d)
-        if args.no_drift:
-            # 站起过程不允许水平方向移动：x/y 钉死，只让 z 随腿伸展变化
-            d.qpos[0] = x0
-            d.qpos[1] = y0
-            d.qvel[0] = 0.0
-            d.qvel[1] = 0.0
-        z_hist.append(d.qpos[2])
+        d.qpos[0], d.qpos[1] = x0, y0
+        d.qvel[0] = d.qvel[1] = 0.0
+        cmd_hist.append([qf[L][0] for L in LEGS] + [qf[L][1] for L in LEGS])
+        z_hist.append(float(d.qpos[2]))
         t += dt
         if renderer is not None and k % 20 == 0:
             renderer.update_scene(d, camera=cam)
@@ -163,14 +159,18 @@ def main():
             if not viewer.is_running():
                 break
         k += 1
-        if k % 500 == 0:
-            print(f"  t={t:4.1f}s [{stage}] 机身高度 {d.qpos[2]:.3f} m")
+        if k % 1000 == 0:
+            print(f"  t={t:4.1f}s [{stage}] 高度 {d.qpos[2]:.3f} m")
 
-    print(f"水平位移：dx={d.qpos[0]-x0:+.4f} m  dy={d.qpos[1]-y0:+.4f} m")
+    C = np.array(cmd_hist)
     z = np.array(z_hist)
-    print(f"\n机身高度：起始 {z[0]:.3f} -> 结束 {z[-1]:.3f} m")
-    print(f"  最低 {z.min():.3f}  最高 {z.max():.3f}  末段标准差 {z[-500:].std()*1000:.1f} mm")
-    print(f"  单步最大跳变 {np.abs(np.diff(z)).max()*1000:.1f} mm")
+    print(f"\n机身高度：{z[0]:.3f} -> {z[-1]:.3f} m（最低 {z.min():.3f}，最高 {z.max():.3f}）")
+    print(f"站定后抖动 {z[-400:].std()*1000:.2f} mm   单步最大跳变 {np.abs(np.diff(z)).max()*1000:.1f} mm")
+    print(f"水平位移 dx={d.qpos[0]-x0:+.4f} m  dy={d.qpos[1]-y0:+.4f} m")
+    if len(C) > 3:
+        vel = np.degrees(np.abs(np.diff(C, axis=0)).max() / dt)
+        acc = np.degrees(np.abs(np.diff(C, 2, axis=0)).max() / dt**2)
+        print(f"指令平滑度：最大角速度 {vel:.1f} °/s，最大角加速度 {acc:.0f} °/s²")
     if frames:
         from PIL import Image
         imgs = [Image.fromarray(f) for f in frames]
