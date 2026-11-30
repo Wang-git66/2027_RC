@@ -6,3 +6,4 @@ versions/
 
 __pycache__/
 *.pyc
+out/
