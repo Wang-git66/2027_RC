@@ -14,6 +14,7 @@
 """
 import argparse
 import os
+from collections import deque
 import sys
 import time
 
@@ -28,6 +29,69 @@ from srb_mpc import SRB, SRBMPC, G, composite_inertia  # noqa: E402
 PHASE_WALK = {"FL": 0.0, "RR": 0.25, "FR": 0.5, "RL": 0.75}
 # 对角 trot：任意时刻 2 脚支撑
 PHASE_TROT = {"FL": 0.0, "RR": 0.0, "FR": 0.5, "RL": 0.5}
+
+
+def trail_color(f):
+    """old -> light blue, new -> orange (shows direction, never hides old points)."""
+    f = float(np.clip(f, 0.0, 1.0))
+    a = np.array([0.55, 0.72, 0.92])
+    b = np.array([0.95, 0.25, 0.10])
+    c = a + (b - a) * f
+    return np.array([c[0], c[1], c[2], 0.95], np.float32)
+
+
+def draw_trails(scn, pts, clear=False, limit=0):
+    """把一条腿的足端轨迹画成 capsule 线段（GIF 主 scene）。"""
+    import mujoco
+    if clear:
+        scn.ngeom = 0
+    arr = list(pts)
+    if limit and len(arr) > limit:
+        arr = arr[-limit:]
+    if len(arr) > 4000:
+        arr = arr[:: max(1, len(arr) // 4000)]
+    if len(arr) < 2:
+        return
+    n = len(arr)
+    for i, (a, b) in enumerate(zip(arr[:-1], arr[1:])):
+        if scn.ngeom >= scn.maxgeom:
+            return
+        col = trail_color(i / max(1, n - 1))
+        g = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_CAPSULE,
+                            np.zeros(3), np.zeros(3), np.eye(3).ravel(), col)
+        mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.006,
+                             np.asarray(a, np.float64), np.asarray(b, np.float64))
+        g.rgba[:] = col
+        scn.ngeom += 1
+    if scn.ngeom < scn.maxgeom:
+        g = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_SPHERE,
+                            np.array([0.010, 0.0, 0.0]), np.asarray(arr[-1], np.float64),
+                            np.eye(3).ravel(), trail_color(1.0))
+        g.rgba[:] = trail_color(1.0)
+        scn.ngeom += 1
+
+
+def draw_trail_points(scn, pts):
+    """viewer.user_scn：单腿轨迹用小球画，保留整段，不清窗口。"""
+    import mujoco
+    scn.ngeom = 0
+    arr = list(pts)
+    n = len(arr)
+    if n == 0:
+        return
+    step = max(1, n // 4000)          # 超长时抽稀，保证 viewer 帧率
+    for i in range(0, n, step):
+        if scn.ngeom >= scn.maxgeom:
+            return
+        col = trail_color(i / max(1, n - 1))
+        g = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_SPHERE,
+                            np.array([0.0045, 0.0, 0.0]), np.asarray(arr[i], np.float64),
+                            np.eye(3).ravel(), col)
+        g.rgba[:] = col
+        scn.ngeom += 1
 
 
 def main():
@@ -85,6 +149,12 @@ def main():
                     help="高度积分增益（消掉稳态高度偏差）")
     ap.add_argument("--kp-swing", type=float, default=80.0)
     ap.add_argument("--kd-swing", type=float, default=4.0)
+    ap.add_argument("--tau-slew", type=float, default=0.5,
+                    help="力矩指令斜率上限 N·m/ms（0=不限；默认 0.5）")
+    ap.add_argument("--blend-ms", type=float, default=30.0,
+                    help="stance/swing 力矩 crossfade 时间 ms（0=硬切）")
+    ap.add_argument("--ref-tau", type=float, default=0.030,
+                    help="摆动 q 参考一阶低通时间常数 s（0=不滤；默认 30 ms）")
     ap.add_argument("--land-ramp", type=float, default=0.04, help="落地力渐变时间 s")
     ap.add_argument("--contact-override", type=int, default=3,
                     help="用实测接触状态覆盖 horizon 前几步（0=关闭）")
@@ -114,6 +184,31 @@ def main():
     ap.add_argument("--w-force", type=float, default=1e-3)
     ap.add_argument("--view", action="store_true")
     ap.add_argument("--gif", default="")
+    ap.add_argument("--gif-fps", type=float, default=50.0,
+                    help="GIF 帧率（默认 50；旧的每 40 步/40ms 约 12.5fps 且 2 倍速）")
+    ap.add_argument("--gif-speed", type=float, default=1.0,
+                    help="GIF 播放速度倍数（1=实时；0.5=慢动作）")
+    ap.add_argument("--gif-start", type=float, default=0.0,
+                    help="从第几秒开始录（跳过起身/起步）")
+    ap.add_argument("--view-fps", type=float, default=60.0,
+                    help="viewer 刷新帧率（默认 60；旧版每 10 步约 30fps）")
+    ap.add_argument("--trails", type=int, default=1,
+                    help="viewer/GIF 里画一条腿的足端轨迹（0=关闭）")
+    ap.add_argument("--trail-leg", default="FL", choices=["FL", "FR", "RL", "RR"],
+                    help="画哪条腿的轨迹（默认 FL）")
+    ap.add_argument("--trail-keep", type=int, default=1,
+                    help="1=保留整段轨迹（默认，不消失）；0=只保留 --trail-sec")
+    ap.add_argument("--trail-sec", type=float, default=2.0,
+                    help="trail-keep=0 时的保留时长 s")
+    ap.add_argument("--view-follow", type=int, default=1,
+                    help="viewer 相机跟随机身（1=是，0=固定在世界原点）")
+    ap.add_argument("--cam-distance", type=float, default=1.6, help="GIF 相机距离 m")
+    ap.add_argument("--cam-elevation", type=float, default=-14.0, help="GIF 相机俯仰")
+    ap.add_argument("--cam-azimuth", type=float, default=125.0, help="GIF 相机方位")
+    ap.add_argument("--cam-lookat-z", type=float, default=0.25, help="GIF 相机看向的高度")
+    ap.add_argument("--trace-csv", default="", help="导出单腿轨迹 CSV（足端/髋/机身系）")
+    ap.add_argument("--trace-leg", default="FL", choices=["FL", "FR", "RL", "RR"],
+                    help="要导出的腿（默认 FL）")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -137,8 +232,19 @@ def main():
     d.qpos[3:7] = [1, 0, 0, 0]
     mujoco.mj_forward(m, d)
     dt = float(m.opt.timestep)
+    gif_stride = max(1, int(round(1.0 / (max(args.gif_fps, 1.0) * dt))))
+    view_stride = max(1, int(round(1.0 / (max(args.view_fps, 1.0) * dt))))
+    trail_stride = max(1, int(round(0.01 / dt)))          # 100 Hz 采样
+    trail_len = max(2, int(round(args.trail_sec / (dt * trail_stride))))
 
     legs = {L: LegIK(m, d, L) for L in LEGS}
+    # LegIK.foot()/ik() 会临时改写 d.qpos 做 FK/数值雅可比；直接用主 d 会把
+    # 仿真状态留在最后一次试探 q 上，闭链约束随后被拉断（实测 70~80 mm）。
+    # 给每条腿一个私有的 MjData，只用于运动学，不再碰主仿真状态。
+    for L in LEGS:
+        legs[L].d = mujoco.MjData(m)
+        legs[L].d.qpos[:] = d.qpos
+        mujoco.mj_forward(m, legs[L].d)
     site_ids = [i for i in range(m.nsite)
                 if "closure" in (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_SITE, i) or "")]
     for _ in range(len(LEGS)):
@@ -221,6 +327,7 @@ def main():
 
     def foot_jac(L):
         leg = legs[L]
+        leg.d.qpos[:] = d.qpos          # 私有 FK 数据同步当前机身位姿
         q1, q2 = d.qpos[leg.adr[0]], d.qpos[leg.adr[1]]
         f0 = leg.foot(q1, q2)
         J = np.zeros((2, 2))
@@ -315,12 +422,21 @@ def main():
         renderer = mujoco.Renderer(m, height=360, width=480)
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        cam.azimuth = 125.0
-        cam.elevation = -14.0
-        cam.distance = 1.6
-        cam.lookat[:] = [0.0, 0.0, 0.25]
+        cam.azimuth = args.cam_azimuth
+        cam.elevation = args.cam_elevation
+        cam.distance = args.cam_distance
+        cam.lookat[:] = [0.0, 0.0, args.cam_lookat_z]
 
     swing_dbg = {}
+    # ---- 指令平滑状态（电机可执行化）----
+    tau_prev = np.zeros(m.nu)
+    blend_left = {L: 0 for L in LEGS}
+    last_mode = {L: stance_of(L, 0.0) for L in LEGS}
+    qref_f = {L: None for L in LEGS}
+    qref_cmd = {L: None for L in LEGS}
+    qref_prev = {L: None for L in LEGS}
+    dqref_prev = {L: None for L in LEGS}
+    max_dtau = max_dq = max_ddq = 0.0
     prev_stance = {L: stance_of(L, 0.0) for L in LEGS}
     v_trim, z_trim = 0.0, 0.0
     sway_tilt, sway_dy = 0.0, 0.0              # 慢积分：补 MPC 没有积分造成的稳态误差
@@ -331,6 +447,19 @@ def main():
     slip_cnt = {L: 0 for L in LEGS}
     step_disp = []                          # 每次落脚到离地的净位移（正=向前）
     prev_foot = {L: d.site_xpos[legs[L].site].copy() for L in LEGS}
+    trail_maxlen = None if args.trail_keep else trail_len
+    trail = {L: deque(maxlen=trail_maxlen) for L in LEGS}
+    hip_local = {L: legs[L].hip - np.array([0.0, 0.0, z0]) for L in LEGS}
+    trace = []
+    closure_pairs = [("closure_002_a_site", "closure_002_b_site"),
+                     ("closure_003_a_site", "closure_003_b_site"),
+                     ("closure_003_003_a_site", "closure_003_003_b_site"),
+                     ("closure_004_a_site", "closure_004_b_site")]
+    closure_ids = [(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, a),
+                    mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, b))
+                   for a, b in closure_pairs]
+    max_closure = 0.0
+    closure_max = [0.0] * len(closure_ids)
     td_foot = {L: None for L in LEGS}
     hold_y = {L: None for L in LEGS}       # 支撑脚"钉住"的目标位置（世界 y,z）
     prev_ct = {L: None for L in LEGS}      # 上一帧的足端 y,z（算足端速度）
@@ -497,6 +626,7 @@ def main():
 
         # ---------- 出力 ----------
         for i, L in enumerate(LEGS):
+            qref_cmd[L] = None
             st = stance_of(L, t_gait)
             zf = float(d.site_xpos[legs[L].site][2])
             gate = float(np.clip((z_ground + args.contact_tol - zf)
@@ -591,8 +721,18 @@ def main():
                     p[1] += (hip_now(L)[1] - p[1]) * args.tuck * bell / 0.05
                 swing_dbg[L] = (float(p[1]), float(p[2]), float(u_ph))
                 hip = legs[L].hip
-                qref = legs[L].ik(np.array([p[1] - hip[1], p[2] - hip[2]]),
-                                  q_stand[L])
+                legs[L].d.qpos[:] = d.qpos   # 同步当前机身位姿再解 IK
+                qref_raw = np.array(legs[L].ik(
+                    np.array([p[1] - hip[1], p[2] - hip[2]]), q_stand[L]), float)
+                if args.ref_tau > 0:
+                    if qref_f[L] is None:
+                        qref_f[L] = qref_raw.copy()
+                    else:
+                        qref_f[L] += (qref_raw - qref_f[L]) * dt / (args.ref_tau + dt)
+                    qref = qref_f[L]
+                else:
+                    qref = qref_raw
+                qref_cmd[L] = qref.copy()
                 for j, k in enumerate(("rear", "front")):
                     jid = act(L, k)
                     qq = d.qpos[m.jnt_qposadr[m.actuator_trnid[jid, 0]]]
@@ -600,6 +740,42 @@ def main():
                     d.ctrl[jid] = float(np.clip(
                         args.kp_swing * (qref[j] - qq) - args.kd_swing * dq,
                         -args.tau_max, args.tau_max))
+
+        # ---------- 指令平滑：ref 低通 + 模式 crossfade + tau slew ----------
+        dtau_step = args.tau_slew * dt * 1000.0 if args.tau_slew > 0 else 1e9
+        blend_steps = max(1, int(round(args.blend_ms / (dt * 1000.0))))
+        for i, L in enumerate(LEGS):
+            st = stance_of(L, t_gait)
+            if st != last_mode[L]:
+                blend_left[L] = blend_steps
+            last_mode[L] = st
+            for j, k in enumerate(("rear", "front")):
+                ai = act(L, k)
+                target = float(d.ctrl[ai])
+                prev = float(tau_prev[ai])
+                if blend_left[L] > 0:
+                    w = (blend_steps - blend_left[L] + 1) / blend_steps
+                    val = prev + (target - prev) * w
+                    blend_left[L] -= 1
+                else:
+                    val = target
+                if args.tau_slew > 0:
+                    val = min(max(val, prev - dtau_step), prev + dtau_step)
+                d.ctrl[ai] = float(val)
+                max_dtau = max(max_dtau, abs(val - prev) / (dt * 1000.0))
+                tau_prev[ai] = float(val)
+            if qref_cmd[L] is None:
+                qref_prev[L] = None
+                dqref_prev[L] = None
+            else:
+                q = np.asarray(qref_cmd[L], float)
+                if qref_prev[L] is not None:
+                    dq = (q - qref_prev[L]) / dt
+                    max_dq = max(max_dq, float(np.max(np.abs(q - qref_prev[L]))) / (dt * 1000.0))
+                    if dqref_prev[L] is not None:
+                        max_ddq = max(max_ddq, float(np.max(np.abs(dq - dqref_prev[L]))) / (dt * 1000.0))
+                    dqref_prev[L] = dq
+                qref_prev[L] = q.copy()
 
         for L in LEGS:
             fp = d.site_xpos[legs[L].site]
@@ -611,6 +787,26 @@ def main():
             prev_foot[L] = fp.copy()
 
         mujoco.mj_step(m, d)
+        gap_now = 0.0
+        if closure_ids:
+            for pi, (a, b) in enumerate(closure_ids):
+                g = float(np.linalg.norm(d.site_xpos[a] - d.site_xpos[b]))
+                closure_max[pi] = max(closure_max[pi], g)
+                gap_now = max(gap_now, g)
+            max_closure = max(max_closure, gap_now)
+        if args.trace_csv and step % 4 == 0:
+            L = args.trace_leg
+            R = d.xmat[base_bid].reshape(3, 3)
+            hip_w = np.array(d.qpos[0:3], float) + R @ hip_local[L]
+            foot_w = d.site_xpos[legs[L].site].copy()
+            rel = R.T @ (foot_w - hip_w)
+            st_all = [1.0 if stance_of(K, t_gait) else 0.0 for K in LEGS]
+            trace.append([t, t_gait, phase_of(L, t_gait), 1.0 if stance_of(L, t_gait) else 0.0,
+                          foot_w[0], foot_w[1], foot_w[2], hip_w[0], hip_w[1], hip_w[2],
+                          rel[1], rel[2], d.qpos[1], d.qpos[2], roll, pitch] + st_all)
+        if args.trails and step % trail_stride == 0:
+            L = args.trail_leg
+            trail[L].append(d.site_xpos[legs[L].site].copy())
         z_h.append(float(d.qpos[2]))
         y_h.append(float(d.qpos[1]))
         x_h.append(float(d.qpos[0]))
@@ -622,11 +818,17 @@ def main():
             t_gait_end = max(t_gait_end, t_gait)
         t += dt
 
-        if renderer is not None and step % 40 == 0:
-            cam.lookat[:] = [d.qpos[0], d.qpos[1], 0.25]   # 相机跟随机身
+        if renderer is not None and step % gif_stride == 0 and t >= args.gif_start:
+            cam.lookat[:] = [d.qpos[0], d.qpos[1], args.cam_lookat_z]   # 相机跟随机身
             renderer.update_scene(d, camera=cam)
+            if args.trails:
+                draw_trails(renderer.scene, trail[args.trail_leg], clear=False, limit=600)
             frames.append(renderer.render().copy())
-        if viewer is not None and step % 10 == 0:
+        if viewer is not None and step % view_stride == 0:
+            if args.view_follow:
+                viewer.cam.lookat[:] = [d.qpos[0], d.qpos[1], 0.15]
+            if args.trails:
+                draw_trails(viewer.user_scn, trail[args.trail_leg], clear=True)
             viewer.sync()
             if not viewer.is_running():
                 break
@@ -664,7 +866,7 @@ def main():
             print(f"  t={t:5.2f}s y={d.qpos[1]:+.3f} z={d.qpos[2]:.3f} "
                   f"v={d.qvel[1]:+.2f} roll={np.degrees(roll):+5.1f}° "
                   f"pitch={np.degrees(pitch):+5.1f}° "
-                  f"ΣFz={f_new[:,1].sum():5.1f}/实测{ground_fz():5.1f}")
+                  f"ΣFz={f_new[:,1].sum():5.1f}/实测{ground_fz():5.1f}  闭链={gap_now*1000:5.2f}mm")
 
     z = np.array(z_h); y = np.array(y_h); rp = np.array(rp_h)
     n_tail = min(len(z), int(2.0 / dt))
@@ -673,6 +875,10 @@ def main():
           f"平均速度 {(y[-1]-y[0])/max(t,1e-6):+.3f} m/s")
     print(f"高度 {z.min():.3f}~{z.max():.3f} m（末段均值 {z[-n_tail:].mean():.3f}，"
           f"目标 {z_ref:.3f}）")
+    z_tail, rp_tail = z[-n_tail:], rp[-n_tail:]
+    print(f"末段 2s：高度峰峰 {(z_tail.max()-z_tail.min())*1000:.1f} mm，"
+          f"roll RMS {np.degrees(np.sqrt(np.mean(rp_tail[:,0]**2))):.1f}°，"
+          f"pitch RMS {np.degrees(np.sqrt(np.mean(rp_tail[:,1]**2))):.1f}°")
     if args.push_x or args.push_y:
         xa = np.array(x_h); ya = np.array(y_h)
         print(f"扰动：push_x={args.push_x:+g} N  push_y={args.push_y:+g} N，"
@@ -683,16 +889,23 @@ def main():
               f" -> {np.abs(np.mean(np.diff(ya[-int(0.5/dt):]))/dt):.2f} m/s")
     print(f"姿态 |roll|max {np.degrees(np.abs(rp[:,0]).max()):.1f}°  "
           f"|pitch|max {np.degrees(np.abs(rp[:,1]).max()):.1f}°")
+    print(f"闭链最大间隙 {max_closure*1000:.3f} mm  "
+          f"（各腿 {', '.join(f'{x*1000:.1f}' for x in closure_max)} mm）")
     print(f"QP 平均 {np.mean(solve_ms):.2f} ms，{np.mean(iters):.1f} 次迭代，"
           f"未收敛 {n_bad}/{len(iters)}")
+    print(f"指令平滑：max|Δτ|/ms {max_dtau:.4f} N·m/ms   "
+          f"max|Δq|/ms {max_dq:.5f} rad/ms   max|Δdq|/ms {max_ddq:.5f} (rad/s)/ms")
+    print(f"            tau_slew={args.tau_slew:g} N·m/ms  blend={args.blend_ms:g} ms  "
+          f"ref_tau={args.ref_tau*1000:g} ms")
     gz = np.array(gz_h)
     fly = float(np.mean(gz < 5.0)) if len(gz) else 0.0
     print(f"地面反力：均值 {gz.mean():.1f} N，腾空占比 {fly*100:.1f}%"
           f"（指令均值 {np.mean(cmd_h):.1f} N）")
     if t_gait_end > 0:
         vv = np.array(v_hist)
-        back = float(np.mean(vv < -0.02)) if len(vv) else 0.0
-        print(f"纵向：迈步中倒退时间占比 {back*100:.1f}%（v<-0.02 m/s），"
+        # 车头朝 -y：前进 v<0，"倒退"是 v>+0.02。
+        back = float(np.mean(vv > 0.02)) if len(vv) else 0.0
+        print(f"纵向：迈步中倒退时间占比 {back*100:.1f}%（v>+0.02 m/s），"
               f"速度 {vv.mean():+.3f} m/s")
     if step_disp:
         sd = np.array(step_disp) * 1000
@@ -709,8 +922,24 @@ def main():
         _d = _os.path.dirname(_os.path.abspath(args.gif))
         _os.makedirs(_d, exist_ok=True)
         imgs = [Image.fromarray(fr) for fr in frames]
-        imgs[0].save(args.gif, save_all=True, append_images=imgs[1:], duration=40, loop=0)
-        print(f"GIF: {args.gif}")
+        duration_ms = max(1, int(round(1000.0 / (max(args.gif_fps, 1.0) * max(args.gif_speed, 1e-6)))))
+        imgs[0].save(args.gif, save_all=True, append_images=imgs[1:],
+                     duration=duration_ms, loop=0)
+        print(f"GIF: {args.gif}（{len(imgs)} 帧，{args.gif_fps*args.gif_speed:.0f} fps，"
+              f"{duration_ms} ms/帧）")
+
+    if args.trace_csv and trace:
+        np.savetxt(args.trace_csv, np.array(trace), delimiter=",",
+                   header="t,t_gait,phase,stance,foot_x,foot_y,foot_z,hip_x,hip_y,hip_z,bfy,bfz,body_y,body_z,roll,pitch,st_FL,st_FR,st_RL,st_RR",
+                   comments="")
+        print(f"TRACE: {args.trace_csv}（{len(trace)} 点，{args.trace_leg}）")
+
+    # 这个环境的 Mesa/llvmpipe 在 viewer 退出时偶尔会在 GLFW teardown 里 139；
+    # 结果/GIF 都已落盘，直接 os._exit(0) 绕开解释器和 GL 上下文的析构。
+    if viewer is not None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
